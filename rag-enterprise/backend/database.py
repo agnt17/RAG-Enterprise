@@ -8,14 +8,16 @@ import enum
 
 load_dotenv()
 
-DATABASE_URL = os.getenv("DATABASE_URL")
+DATABASE_URL = (os.getenv("DATABASE_URL") or "").strip().strip('"').strip("'")
 if not DATABASE_URL:
     raise RuntimeError("DATABASE_URL environment variable is required but not set")
 
-if DATABASE_URL.startswith("postgresql+psycopg://"):
-    DATABASE_URL = DATABASE_URL.replace("postgresql+psycopg://", "postgresql://", 1)
-elif DATABASE_URL.startswith("postgres://"):
-    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
+if DATABASE_URL.lower().startswith("postgresql+psycopg://"):
+    DATABASE_URL = "postgresql://" + DATABASE_URL.split("://", 1)[1]
+elif DATABASE_URL.lower().startswith("postgres://"):
+    DATABASE_URL = "postgresql://" + DATABASE_URL.split("://", 1)[1]
+
+print(f"Startup: DB scheme={DATABASE_URL.split('://', 1)[0]}", flush=True)
 
 engine_kwargs = {"pool_pre_ping": True}
 if DATABASE_URL.startswith("postgresql"):
