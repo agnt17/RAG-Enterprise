@@ -38,9 +38,13 @@ VERIFICATION_RESEND_COOLDOWN_SECONDS = 60
 FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:5173").rstrip("/")
 LEGAL_TERMS_VERSION = os.getenv("LEGAL_TERMS_VERSION", "2026-04-18")
 LEGAL_PRIVACY_VERSION = os.getenv("LEGAL_PRIVACY_VERSION", "2026-04-18")
+print("Startup: running create_tables()...", flush=True)
 create_tables()
+print("Startup: running ensure_user_columns()...", flush=True)
 ensure_user_columns()  # Ensure new columns exist
+print("Startup: running ensure_buckets_exist()...", flush=True)
 ensure_buckets_exist()  # Ensure Supabase storage buckets exist
+print("Startup: initialization complete.", flush=True)
 
 app.add_middleware(
     CORSMiddleware,
