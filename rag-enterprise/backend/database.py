@@ -12,10 +12,8 @@ DATABASE_URL = (os.getenv("DATABASE_URL") or "").strip().strip('"').strip("'")
 if not DATABASE_URL:
     raise RuntimeError("DATABASE_URL environment variable is required but not set")
 
-if DATABASE_URL.lower().startswith("postgresql+psycopg://"):
-    DATABASE_URL = "postgresql://" + DATABASE_URL.split("://", 1)[1]
-elif DATABASE_URL.lower().startswith("postgres://"):
-    DATABASE_URL = "postgresql://" + DATABASE_URL.split("://", 1)[1]
+if DATABASE_URL.lower().startswith(("postgresql+psycopg://", "postgresql://", "postgres://")):
+    DATABASE_URL = "postgresql+psycopg2://" + DATABASE_URL.split("://", 1)[1]
 
 print(f"Startup: DB scheme={DATABASE_URL.split('://', 1)[0]}", flush=True)
 
