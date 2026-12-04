@@ -40,6 +40,7 @@ import re
 load_dotenv()
 
 EMBEDDING_MODEL = (os.getenv("COHERE_EMBED_MODEL") or "embed-english-v3.0").strip()
+GROQ_MODEL = (os.getenv("GROQ_MODEL") or "openai/gpt-oss-20b").strip()
 _DEVANAGARI_PATTERN = re.compile(r"[\u0900-\u097F]")
 _HINGLISH_TOKEN_PATTERN = re.compile(r"[a-zA-Z']+")
 _HINGLISH_HINT_WORDS = {
@@ -392,7 +393,7 @@ def query_with_sources(
 
     # ── Step 8: Run the LLM chain ─────────────────────────────
     llm = ChatGroq(
-        model="llama-3.3-70b-versatile",
+        model=GROQ_MODEL,
         api_key=os.getenv("GROQ_API_KEY"),
         temperature=0,
     )
