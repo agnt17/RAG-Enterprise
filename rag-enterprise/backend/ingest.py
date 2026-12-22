@@ -101,6 +101,8 @@ def _extract_documents_with_tesseract_ocr(file_path: str) -> list[Document] | No
 
     ocr_langs = (os.getenv("OCR_LANGS") or "hin+eng").strip()
     render_scale = _safe_float_env("OCR_RENDER_SCALE", default=2.0)
+    max_pages = max(1, int(_safe_float_env("OCR_MAX_PAGES", default=100)))
+    max_pixels = int(_safe_float_env("OCR_MAX_PAGE_PIXELS", default=24_000_000))
 
     try:
         pdf = pdfium.PdfDocument(file_path)
@@ -109,28 +111,35 @@ def _extract_documents_with_tesseract_ocr(file_path: str) -> list[Document] | No
 
     ocr_docs: list[Document] = []
     try:
-        for page_index in range(len(pdf)):
+        for page_index in range(min(len(pdf), max_pages)):
             page = pdf[page_index]
-            bitmap = page.render(scale=render_scale)
-            pil_image = bitmap.to_pil()
-            text = (pytesseract.image_to_string(pil_image, lang=ocr_langs) or "").strip()
-            ocr_docs.append(
-                Document(
-                    page_content=text,
-                    metadata={
-                        "source": file_path,
-                        "page": page_index,
-                        "ocr_engine": "tesseract",
-                    },
+            bitmap = None
+            pil_image = None
+            try:
+                width, height = page.get_size()
+                scale = render_scale
+                if width > 0 and height > 0 and (width * scale) * (height * scale) > max_pixels:
+                    scale = min(scale, (max_pixels / (width * height)) ** 0.5)
+                bitmap = page.render(scale=max(0.5, scale))
+                pil_image = bitmap.to_pil()
+                text = (pytesseract.image_to_string(pil_image, lang=ocr_langs, timeout=15) or "").strip()
+                ocr_docs.append(
+                    Document(
+                        page_content=text,
+                        metadata={
+                            "source": os.path.basename(file_path),
+                            "page": page_index,
+                            "ocr_engine": "tesseract",
+                        },
+                    )
                 )
-            )
-
-            if hasattr(pil_image, "close"):
-                pil_image.close()
-            if hasattr(bitmap, "close"):
-                bitmap.close()
-            if hasattr(page, "close"):
-                page.close()
+            finally:
+                if pil_image is not None and hasattr(pil_image, "close"):
+                    pil_image.close()
+                if bitmap is not None and hasattr(bitmap, "close"):
+                    bitmap.close()
+                if hasattr(page, "close"):
+                    page.close()
     except Exception:
         return None
     finally:
@@ -172,6 +181,7 @@ def ingest_pdf(
     db=None,
     user_id: str = None,
     document_id: str = None,
+    source_filename: str | None = None,
 ) -> str:
     """
     Ingest a PDF into the RAG pipeline.
@@ -207,12 +217,17 @@ def ingest_pdf(
 
     # ── 2. Load and chunk the PDF ────────────────────────────
     documents = _load_documents_with_quality_fallback(file_path)
+    display_source = os.path.basename(source_filename or file_path)
+    for doc in documents:
+        doc.metadata["source"] = display_source
 
     splitter = RecursiveCharacterTextSplitter(
         chunk_size=1000,
         chunk_overlap=200
     )
-    chunks = splitter.split_documents(documents)
+    chunks = [c for c in splitter.split_documents(documents) if (c.page_content or "").strip()]
+    if not chunks:
+        raise ValueError("No readable text could be extracted from this PDF.")
 
     # ── 3. Embed and upsert into Pinecone ────────────────────
     PineconeVectorStore.from_documents(
@@ -240,8 +255,8 @@ def ingest_pdf(
                     user_id     = user_id,
                     content     = chunk.page_content,
                     chunk_index = i,
-                    page_num    = chunk.metadata.get("page", 0) + 1,  # 1-indexed
-                    source      = chunk.metadata.get("source", ""),
+                    page_num    = int(chunk.metadata.get("page", 0)) + 1,  # 1-indexed
+                    source      = display_source,
                 )
             )
         db.bulk_save_objects(chunk_records)

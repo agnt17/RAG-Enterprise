@@ -4,9 +4,9 @@ Plan limits and enforcement for DocMind subscriptions.
 This module defines plan tiers and enforces usage limits.
 """
 
-from datetime import datetime, timedelta
+from datetime import datetime
+import json
 from sqlalchemy.orm import Session
-from sqlalchemy import func
 
 # ── Plan Configuration ─────────────────────────────────────
 PLAN_LIMITS = {
@@ -94,7 +94,7 @@ def check_document_limit(db: Session, user_id: str, plan: str) -> dict:
         "can_upload": can_upload,
         "current_count": current_count,
         "max_allowed": max_docs if max_docs != float('inf') else "Unlimited",
-        "remaining": (max_docs - current_count) if max_docs != float('inf') else "Unlimited"
+        "remaining": max(0, max_docs - current_count) if max_docs != float('inf') else "Unlimited"
     }
 
 
@@ -102,9 +102,9 @@ def check_file_size_limit(plan: str, file_size_bytes: int) -> dict:
     """Check if file size is within plan limits"""
     limits = get_plan_limits(plan)
     max_size_bytes = limits["max_file_size_mb"] * 1024 * 1024
-    
+
     return {
-        "allowed": file_size_bytes <= max_size_bytes,
+        "allowed": 0 < file_size_bytes <= max_size_bytes,
         "file_size_mb": round(file_size_bytes / (1024 * 1024), 2),
         "max_allowed_mb": limits["max_file_size_mb"]
     }
@@ -115,25 +115,25 @@ def check_question_limit(db: Session, user_id: str, plan: str) -> dict:
     limits = get_plan_limits(plan)
     current_count = get_user_questions_this_month(db, user_id)
     max_questions = limits["max_questions_per_month"]
-    
+
     can_ask = current_count < max_questions if max_questions != float('inf') else True
-    
+
     return {
         "can_ask": can_ask,
         "current_count": current_count,
         "max_allowed": max_questions if max_questions != float('inf') else "Unlimited",
-        "remaining": (max_questions - current_count) if max_questions != float('inf') else "Unlimited"
+        "remaining": max(0, max_questions - current_count) if max_questions != float('inf') else "Unlimited"
     }
 
 
 def log_usage(db: Session, user_id: str, action: str, extra_data: dict = None):
     """Log a usage event (question, upload, etc.)"""
     from database import UsageLog
-    
+
     log = UsageLog(
         user_id=user_id,
         action=action,
-        extra_data=str(extra_data) if extra_data else None
+        extra_data=json.dumps(extra_data) if extra_data else None
     )
     db.add(log)
     db.commit()

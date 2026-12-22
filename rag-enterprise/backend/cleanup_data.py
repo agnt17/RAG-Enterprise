@@ -4,8 +4,9 @@ from typing import Iterable
 
 from sqlalchemy import and_
 
-from database import SessionLocal, User, Document, Conversation
+from database import SessionLocal, User, Document, Conversation, DocumentChunk, UsageLog, Payment, CouponUsage, EmailLog
 from ingest import delete_namespace
+from supabase_storage import delete_document as delete_stored_document, delete_profile_image
 
 
 def parse_args() -> argparse.Namespace:
@@ -34,6 +35,11 @@ def parse_args() -> argparse.Namespace:
         help="Delete users whose email contains this string (case-insensitive).",
     )
     parser.add_argument(
+        "--include-orphans",
+        action="store_true",
+        help="Also delete orphaned documents/conversations not linked to any user.",
+    )
+    parser.add_argument(
         "--delete-upload-files",
         action="store_true",
         help="Delete files from uploads/ for deleted and orphaned documents.",
@@ -53,7 +59,8 @@ def list_user_targets(db, args: argparse.Namespace) -> list[User]:
     if args.user_id:
         filters.append(User.id.in_(args.user_id))
     if args.email_contains:
-        filters.append(User.email.ilike(f"%{args.email_contains}%"))
+        escaped = args.email_contains.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        filters.append(User.email.ilike(f"%{escaped}%", escape="\\"))
 
     if args.all_users:
         return query.all()
@@ -70,7 +77,10 @@ def list_user_targets(db, args: argparse.Namespace) -> list[User]:
 def remove_local_file(stored_name: str) -> bool:
     if not stored_name:
         return False
-    file_path = os.path.join("uploads", stored_name)
+    safe_leaf = os.path.basename(stored_name)
+    if not safe_leaf:
+        return False
+    file_path = os.path.join("uploads", safe_leaf)
     if not os.path.exists(file_path):
         return False
     os.remove(file_path)
@@ -108,20 +118,13 @@ def main() -> None:
             target_docs = db.query(Document).filter(Document.user_id.in_(user_ids)).all()
             target_conversations = db.query(Conversation).filter(Conversation.user_id.in_(user_ids)).all()
 
-        # Orphans are always cleaned in full cleanup flow.
-        existing_user_ids = {row[0] for row in db.query(User.id).all()}
-        existing_doc_ids = {row[0] for row in db.query(Document.id).all()}
-
-        orphan_docs = [
-            d
-            for d in db.query(Document).all()
-            if d.user_id not in existing_user_ids
-        ]
-        orphan_conversations = [
-            c
-            for c in db.query(Conversation).all()
-            if c.user_id not in existing_user_ids or c.document_id not in existing_doc_ids
-        ]
+        orphan_docs = []
+        orphan_conversations = []
+        if args.all_users or args.include_orphans:
+            orphan_docs = db.query(Document).filter(~Document.user_id.in_(db.query(User.id))).all()
+            orphan_conversations = db.query(Conversation).filter(
+                ~Conversation.user_id.in_(db.query(User.id)) | ~Conversation.document_id.in_(db.query(Document.id))
+            ).all()
 
         namespaces_for_target_docs = [d.id for d in target_docs]
         namespaces_for_orphan_docs = [d.id for d in orphan_docs]
@@ -150,6 +153,12 @@ def main() -> None:
                 try:
                     if remove_local_file(doc.file_path):
                         deleted_files += 1
+                    delete_stored_document(doc.user_id, doc.file_path)
+                except Exception:
+                    pass
+            for uid in user_ids:
+                try:
+                    delete_profile_image(uid)
                 except Exception:
                     pass
 
@@ -158,7 +167,16 @@ def main() -> None:
         deleted_docs_target = 0
         deleted_users = 0
 
+        target_doc_ids = [d.id for d in target_docs]
+        if target_doc_ids:
+            db.query(DocumentChunk).filter(DocumentChunk.document_id.in_(target_doc_ids)).delete(synchronize_session=False)
+
         if user_ids:
+            db.query(DocumentChunk).filter(DocumentChunk.user_id.in_(user_ids)).delete(synchronize_session=False)
+            db.query(UsageLog).filter(UsageLog.user_id.in_(user_ids)).delete(synchronize_session=False)
+            db.query(CouponUsage).filter(CouponUsage.user_id.in_(user_ids)).delete(synchronize_session=False)
+            db.query(Payment).filter(Payment.user_id.in_(user_ids)).delete(synchronize_session=False)
+            db.query(EmailLog).filter(EmailLog.user_id.in_(user_ids)).delete(synchronize_session=False)
             deleted_conv_target = (
                 db.query(Conversation)
                 .filter(Conversation.user_id.in_(user_ids))

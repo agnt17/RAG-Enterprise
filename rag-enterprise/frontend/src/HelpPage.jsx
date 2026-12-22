@@ -69,7 +69,7 @@ export default function HelpPage({ resolvedTheme = "dark" }) {
   const faqs = [
     {
       question: "How do I upload documents?",
-      answer: "To upload documents, click the \"Upload\" button on the main chat interface. You can also drag and drop PDF files. Once the file is uploaded, the system will process it and you can start asking questions about its content."
+      answer: "To upload documents, click the \"Upload New Document\" button in the sidebar. Once the file is uploaded, the system will index it and you can start asking questions about its content."
     },
     {
       question: "How can I switch between documents?",
@@ -89,16 +89,18 @@ export default function HelpPage({ resolvedTheme = "dark" }) {
     },
     {
       question: "What is the file size limit per document?",
-      answer: "Free users can upload up to 10 MB per file, Basic users up to 50 MB, and Pro users up to 100 MB."
+      answer: "Free users can upload up to 10 MB per file, Basic users up to 50 MB, Pro users up to 100 MB, and Enterprise users up to 500 MB."
     }
   ]
 
   return (
-    <div className="min-h-screen">
+    <div className="min-h-[100dvh]">
       {/* Header */}
       <div className={`sticky top-0 z-10 border-b ${isDark ? "bg-black/20 backdrop-blur-xl border-white/[0.08]" : "bg-white/70 backdrop-blur-xl border-slate-200/50"}`}>
         <div className="max-w-5xl mx-auto px-4 sm:px-6 py-4 flex items-center gap-3 sm:gap-4">
           <button
+            type="button"
+            aria-label="Back to DocMind"
             onClick={() => navigate("/")}
             className={`w-9 h-9 rounded-lg flex items-center justify-center transition-colors cursor-pointer
               ${isDark ? "hover:bg-gray-800 text-white" : "hover:bg-slate-100 text-slate-700"}`}
@@ -152,9 +154,14 @@ export default function HelpPage({ resolvedTheme = "dark" }) {
             <p className={`text-sm mb-3 ${isDark ? "text-gray-400" : "text-slate-600"}`}>
               Chat with our team
             </p>
-            <button className={`text-sm font-medium cursor-pointer ${isDark ? "text-green-400 hover:text-green-300" : "text-green-600 hover:text-green-700"}`}>
-             <a href="https://wa.me/+916306842151">Start Chat</a>
-            </button>
+            <a
+              href="https://wa.me/916306842151"
+              target="_blank"
+              rel="noopener noreferrer"
+              className={`inline-block text-sm font-medium cursor-pointer ${isDark ? "text-green-400 hover:text-green-300" : "text-green-600 hover:text-green-700"}`}
+            >
+              Start Chat
+            </a>
           </div>
 
           <div className={`rounded-2xl border p-5 sm:p-6 text-center ${isDark ? "bg-white/[0.06] backdrop-blur-md border-white/[0.08]" : "bg-white/80 backdrop-blur-md border-slate-200/50"}`}>
@@ -217,10 +224,13 @@ export default function HelpPage({ resolvedTheme = "dark" }) {
           <p className={`mb-6 ${isDark ? "text-gray-400" : "text-slate-600"}`}>
             Need more help? Reach out to our support team
           </p>
-          <button className={`px-8 py-3 rounded-lg font-medium transition-colors cursor-pointer
-            w-full sm:w-auto ${isDark ? "bg-blue-600 hover:bg-blue-700 text-white" : "bg-blue-600 hover:bg-blue-700 text-white"}`}>
-            <a href="mailto:adityagupta20042003@gmail.com">Contact Support</a>
-          </button>
+          <a
+            href="mailto:adityagupta20042003@gmail.com"
+            className={`inline-flex items-center justify-center px-8 py-3 rounded-lg font-medium transition-colors cursor-pointer
+            w-full sm:w-auto ${isDark ? "bg-blue-600 hover:bg-blue-700 text-white" : "bg-blue-600 hover:bg-blue-700 text-white"}`}
+          >
+            Contact Support
+          </a>
         </div>
       </div>
     </div>

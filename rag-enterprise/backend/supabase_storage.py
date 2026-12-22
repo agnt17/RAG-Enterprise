@@ -17,9 +17,18 @@ Setup:
 """
 
 import os
-from typing import Optional
+import re
 from dotenv import load_dotenv
 from supabase import create_client, Client
+
+_SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def sanitize_filename(filename: str | None, fallback: str = "document.pdf") -> str:
+    """Strip directory components and unsafe path/header characters from a filename."""
+    leaf = (filename or "").replace("\\", "/").rsplit("/", 1)[-1].strip()
+    cleaned = _SAFE_FILENAME_RE.sub("_", leaf).lstrip("._")
+    return cleaned[:180] or fallback
 
 load_dotenv()
 
@@ -27,10 +36,10 @@ load_dotenv()
 PROFILE_IMAGES_BUCKET = "profile-images"
 DOCUMENTS_BUCKET = "documents"
 
-_supabase_client: Optional[Client] = None
+_supabase_client: Client | None = None
 
 
-def get_supabase_client() -> Optional[Client]:
+def get_supabase_client() -> Client | None:
     """Get or create Supabase client singleton"""
     global _supabase_client
     
@@ -101,8 +110,9 @@ def upload_profile_image(file_data: bytes, user_id: str, filename: str) -> dict:
     if not client:
         raise RuntimeError("Supabase is not configured. Set SUPABASE_URL and SUPABASE_SERVICE_KEY.")
     
-    # Get file extension
-    ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else "jpg"
+    # Get file extension safely
+    safe_name = sanitize_filename(filename, fallback="avatar.jpg")
+    ext = safe_name.rsplit(".", 1)[-1].lower() if "." in safe_name else "jpg"
     if ext not in ["jpg", "jpeg", "png", "gif", "webp"]:
         ext = "jpg"
     
@@ -127,7 +137,7 @@ def upload_profile_image(file_data: bytes, user_id: str, filename: str) -> dict:
         "webp": "image/webp"
     }.get(ext, "image/jpeg")
     
-    result = client.storage.from_(PROFILE_IMAGES_BUCKET).upload(
+    client.storage.from_(PROFILE_IMAGES_BUCKET).upload(
         file_path,
         file_data,
         file_options={"content-type": content_type, "upsert": "true"}
@@ -166,7 +176,7 @@ def delete_profile_image(user_id: str) -> bool:
         return False
 
 
-def get_profile_image_url(user_id: str) -> Optional[str]:
+def get_profile_image_url(user_id: str) -> str | None:
     """
     Get the URL for a user's profile image.
     
@@ -209,12 +219,12 @@ def upload_document(file_data: bytes, user_id: str, doc_id: str, filename: str) 
     if not client:
         raise RuntimeError("Supabase is not configured. Set SUPABASE_URL and SUPABASE_SERVICE_KEY.")
     
-    # Store as: {user_id}/{doc_id}_{filename}
-    # This matches the previous local storage pattern
-    stored_filename = f"{doc_id}_{filename}"
+    # Store as: {user_id}/{doc_id}_{sanitized_filename}
+    safe_filename = sanitize_filename(filename, fallback="document.pdf")
+    stored_filename = f"{doc_id}_{safe_filename}"
     file_path = f"{user_id}/{stored_filename}"
     
-    result = client.storage.from_(DOCUMENTS_BUCKET).upload(
+    client.storage.from_(DOCUMENTS_BUCKET).upload(
         file_path,
         file_data,
         file_options={"content-type": "application/pdf", "upsert": "true"}
@@ -233,7 +243,7 @@ def upload_document(file_data: bytes, user_id: str, doc_id: str, filename: str) 
     }
 
 
-def get_document_url(user_id: str, stored_filename: str, expires_in: int = 3600) -> Optional[str]:
+def get_document_url(user_id: str, stored_filename: str, expires_in: int = 3600) -> str | None:
     """
     Get a signed URL for a document.
     
@@ -260,7 +270,7 @@ def get_document_url(user_id: str, stored_filename: str, expires_in: int = 3600)
         return None
 
 
-def download_document(user_id: str, stored_filename: str) -> Optional[bytes]:
+def download_document(user_id: str, stored_filename: str) -> bytes | None:
     """
     Download a document's contents.
     
@@ -321,11 +331,14 @@ def delete_all_user_documents(user_id: str) -> bool:
         return False
     
     try:
-        # List all files in user's folder
-        files = client.storage.from_(DOCUMENTS_BUCKET).list(user_id)
-        if files:
+        while True:
+            files = client.storage.from_(DOCUMENTS_BUCKET).list(user_id)
+            if not files:
+                break
             paths = [f"{user_id}/{f['name']}" for f in files]
             client.storage.from_(DOCUMENTS_BUCKET).remove(paths)
+            if len(files) < 100:
+                break
         return True
     except Exception:
         return False

@@ -20,6 +20,51 @@ function MessageSkeleton({ align, resolvedTheme }) {
   )
 }
 
+function ThinkingIndicator({ t, onDelayReveal }) {
+  const [isDelayed, setIsDelayed] = useState(false)
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setIsDelayed(true)
+      onDelayReveal?.()
+    }, 6000)
+    return () => clearTimeout(timer)
+  }, [onDelayReveal])
+
+  return (
+    <>
+      <motion.div
+        {...fadeIn}
+        className="flex gap-3"
+      >
+        <div className={`w-7 h-7 rounded-xl shrink-0 flex items-center justify-center text-xs font-bold mt-0.5 border ${t.avatarAi}`}>
+          AI
+        </div>
+        <div className={`px-4 py-3 rounded-2xl ${t.msgAi}`}>
+          <div className="flex gap-[5px] items-center h-4">
+            <span className={`w-1.5 h-1.5 rounded-full bg-current ${t.muted} animate-pulse-dot`} />
+            <span className={`w-1.5 h-1.5 rounded-full bg-current ${t.muted} animate-pulse-dot animate-pulse-dot-2`} />
+            <span className={`w-1.5 h-1.5 rounded-full bg-current ${t.muted} animate-pulse-dot animate-pulse-dot-3`} />
+          </div>
+        </div>
+      </motion.div>
+      <AnimatePresence>
+        {isDelayed && (
+          <motion.p
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.4 }}
+            className={`text-xs text-center ${t.subtext} mt-1`}
+          >
+            Taking longer than usual — server may be warming up.
+          </motion.p>
+        )}
+      </AnimatePresence>
+    </>
+  )
+}
+
 export default function ChatMessages({
   messages, loading, switching,
   documents, user, resolvedTheme, t,
@@ -27,16 +72,13 @@ export default function ChatMessages({
 }) {
   const bottomRef = useRef()
 
-  useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth" })
-  }, [messages])
+  const scrollToBottom = () => {
+    bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" })
+  }
 
-  const [isDelayed, setIsDelayed] = useState(false)
   useEffect(() => {
-    if (!loading) { setIsDelayed(false); return }
-    const timer = setTimeout(() => setIsDelayed(true), 6000)
-    return () => clearTimeout(timer)
-  }, [loading])
+    scrollToBottom()
+  }, [messages, loading])
 
   return (
     <div className="flex-1 overflow-y-auto px-3 sm:px-4 py-4 sm:py-5 flex flex-col gap-4 min-h-0">
@@ -109,36 +151,7 @@ export default function ChatMessages({
             ))}
 
             {/* Thinking indicator */}
-            {loading && (
-              <motion.div
-                {...fadeIn}
-                className="flex gap-3"
-              >
-                <div className={`w-7 h-7 rounded-xl shrink-0 flex items-center justify-center text-xs font-bold mt-0.5 border ${t.avatarAi}`}>
-                  AI
-                </div>
-                <div className={`px-4 py-3 rounded-2xl ${t.msgAi}`}>
-                  <div className="flex gap-[5px] items-center h-4">
-                    <span className={`w-1.5 h-1.5 rounded-full bg-current ${t.muted} animate-pulse-dot`} />
-                    <span className={`w-1.5 h-1.5 rounded-full bg-current ${t.muted} animate-pulse-dot animate-pulse-dot-2`} />
-                    <span className={`w-1.5 h-1.5 rounded-full bg-current ${t.muted} animate-pulse-dot animate-pulse-dot-3`} />
-                  </div>
-                </div>
-              </motion.div>
-            )}
-            <AnimatePresence>
-              {loading && isDelayed && (
-                <motion.p
-                  initial={{ opacity: 0 }}
-                  animate={{ opacity: 1 }}
-                  exit={{ opacity: 0 }}
-                  transition={{ duration: 0.4 }}
-                  className={`text-xs text-center ${t.subtext} mt-1`}
-                >
-                  Taking longer than usual — server may be warming up.
-                </motion.p>
-              )}
-            </AnimatePresence>
+            {loading && <ThinkingIndicator t={t} onDelayReveal={scrollToBottom} />}
             <div ref={bottomRef} />
           </motion.div>
         )}

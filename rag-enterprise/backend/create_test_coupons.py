@@ -8,6 +8,9 @@ from datetime import datetime, timedelta
 import json
 
 def create_test_coupons():
+    import os
+    if os.getenv("ENVIRONMENT", "").lower() == "production" or os.getenv("RENDER"):
+        raise RuntimeError("Refusing to seed test coupons (TEST50, etc.) in production.")
     db = SessionLocal()
     
     test_coupons = [

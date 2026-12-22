@@ -1,14 +1,5 @@
-import { createContext, useContext, useState, useEffect } from "react"
-
-const LanguageContext = createContext()
-
-export const useLanguage = () => {
-  const context = useContext(LanguageContext)
-  if (!context) {
-    throw new Error("useLanguage must be used within LanguageProvider")
-  }
-  return context
-}
+import { useState, useEffect } from "react"
+import { LanguageContext } from "./lib/language"
 
 const translations = {
   en: {

@@ -1,4 +1,4 @@
-import { useNavigate } from "react-router-dom"
+import { useInRouterContext, useNavigate } from "react-router-dom"
 
 const IconHome = () => (
   <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -38,8 +38,25 @@ const IconWrench = () => (
   </svg>
 )
 
-export default function ServerErrorPage({ error, resolvedTheme = "dark" }) {
+function SafeErrorBackButton({ onReset }) {
   const navigate = useNavigate()
+  return (
+    <button
+      type="button"
+      onClick={() => {
+        onReset?.()
+        navigate("/")
+      }}
+      className="flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg font-medium bg-gradient-to-r from-blue-600 to-purple-600 hover:from-blue-700 hover:to-purple-700 text-white transition-all cursor-pointer shadow-lg shadow-blue-500/25"
+    >
+      <IconHome />
+      Back to DocMind
+    </button>
+  )
+}
+
+export default function ServerErrorPage({ error, resolvedTheme = "dark", onReset }) {
+  const inRouter = useInRouterContext()
   const isDark = resolvedTheme === "dark"
 
   const handleRefresh = () => {
@@ -47,11 +64,13 @@ export default function ServerErrorPage({ error, resolvedTheme = "dark" }) {
   }
 
   const reportEmail = "adityagupta20042003@gmail.com"
+  const safePath = `${window.location.origin}${window.location.pathname}`
   const errorDetails = error ? `\n\nError details:\n${error}` : ""
-  const mailtoLink = `mailto:${reportEmail}?subject=DocMind Server Error Report&body=Hi DocMind Team,%0D%0A%0D%0AI encountered a server error while using DocMind.%0D%0A%0D%0ATime: ${new Date().toISOString()}%0D%0APage: ${window.location.href}${encodeURIComponent(errorDetails)}%0D%0A%0D%0APlease look into this issue.%0D%0A%0D%0AThank you!`
+  const body = `Hi DocMind Team,\n\nI encountered a server error while using DocMind.\n\nTime: ${new Date().toISOString()}\nPage: ${safePath}${errorDetails}\n\nPlease look into this issue.\n\nThank you!`
+  const mailtoLink = `mailto:${reportEmail}?subject=${encodeURIComponent("DocMind Server Error Report")}&body=${encodeURIComponent(body)}`
 
   return (
-    <div className={`min-h-screen flex flex-col items-center justify-center px-6`}>
+    <div className={`min-h-[100dvh] flex flex-col items-center justify-center px-4 sm:px-6 py-10 ${isDark ? "bg-[#09090b] text-white" : "bg-slate-50 text-slate-900"}`}>
       {/* DocMind Logo */}
       <div className="flex items-center gap-2 mb-8">
         <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-blue-500 to-purple-600 flex items-center justify-center">
@@ -65,7 +84,7 @@ export default function ServerErrorPage({ error, resolvedTheme = "dark" }) {
 
       {/* 500 Illustration */}
       <div className="relative mb-6">
-        <div className={`text-[120px] font-bold leading-none select-none ${isDark ? "text-gray-800" : "text-slate-200"}`}>
+        <div className={`text-[88px] sm:text-[120px] font-bold leading-none select-none ${isDark ? "text-gray-800" : "text-slate-200"}`}>
           500
         </div>
         <div className="absolute inset-0 flex items-center justify-center">
@@ -112,13 +131,18 @@ export default function ServerErrorPage({ error, resolvedTheme = "dark" }) {
           <IconRefresh />
           Try Again
         </button>
-        <button
-          onClick={() => navigate("/")}
-          className="flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg font-medium bg-gradient-to-r from-blue-600 to-purple-600 hover:from-blue-700 hover:to-purple-700 text-white transition-all cursor-pointer shadow-lg shadow-blue-500/25"
-        >
-          <IconHome />
-          Back to DocMind
-        </button>
+        {inRouter ? (
+          <SafeErrorBackButton onReset={onReset} />
+        ) : (
+          <button
+            type="button"
+            onClick={() => window.location.assign("/")}
+            className="flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg font-medium bg-gradient-to-r from-blue-600 to-purple-600 hover:from-blue-700 hover:to-purple-700 text-white transition-all cursor-pointer shadow-lg shadow-blue-500/25"
+          >
+            <IconHome />
+            Back to DocMind
+          </button>
+        )}
       </div>
 
       {/* Report Section */}

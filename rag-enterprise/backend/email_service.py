@@ -1,3 +1,4 @@
+import html
 import os
 import requests
 from sqlalchemy.orm import Session
@@ -44,8 +45,7 @@ def _record_email_log(
         session.add(log_entry)
         session.commit()
     except Exception:
-        if owns_session:
-            session.rollback()
+        session.rollback()
     finally:
         if owns_session:
             session.close()
@@ -61,7 +61,8 @@ def _send_transactional_email(
     template_name: str,
     user_id: str | None = None,
     db: Session | None = None,
-) -> None:
+    raise_on_error: bool = False,
+) -> bool:
     mode = os.getenv("EMAIL_MODE", "resend").lower()
 
     if mode == "console":
@@ -80,7 +81,7 @@ def _send_transactional_email(
             provider_message_id=None,
             db=db,
         )
-        return
+        return True
 
     if mode != "resend":
         error_message = f"Unsupported EMAIL_MODE={mode}. Use 'resend' or 'console'."
@@ -96,7 +97,9 @@ def _send_transactional_email(
             error_message=error_message,
             db=db,
         )
-        return
+        if raise_on_error:
+            raise RuntimeError(error_message)
+        return False
 
     resend_api_key = os.getenv("RESEND_API_KEY")
     sender = os.getenv("RESEND_FROM_EMAIL", "no-reply@example.com")
@@ -115,7 +118,9 @@ def _send_transactional_email(
             error_message=error_message,
             db=db,
         )
-        return
+        if raise_on_error:
+            raise RuntimeError("Verification email service is not configured. Please contact support.")
+        return False
 
     try:
         response = requests.post(
@@ -155,7 +160,9 @@ def _send_transactional_email(
                 error_message=error_message,
                 db=db,
             )
-            return
+            if raise_on_error:
+                raise RuntimeError("Could not send verification email. Please try again.")
+            return False
 
         _record_email_log(
             recipient=recipient,
@@ -168,6 +175,9 @@ def _send_transactional_email(
             provider_message_id=provider_message_id,
             db=db,
         )
+        return True
+    except RuntimeError:
+        raise
     except Exception as exc:
         error_message = repr(exc)
         print(f"[EMAIL-ERROR] Failed to send {email_type} email via Resend: {error_message}")
@@ -182,31 +192,40 @@ def _send_transactional_email(
             error_message=error_message,
             db=db,
         )
+        if raise_on_error:
+            raise RuntimeError("Could not send verification email. Please try again.") from exc
+        return False
 
 
 def _render_verification_template(name: str | None, otp_code: str, magic_link: str, expires_minutes: int) -> tuple[str, str, str]:
     brand = _build_brand_prefix()
+    support_email = _build_support_email()
     greeting = f"Hi {name}," if name else "Hi,"
+    escaped_brand = html.escape(brand, quote=True)
+    escaped_greeting = html.escape(greeting, quote=True)
+    escaped_otp = html.escape(otp_code, quote=True)
+    escaped_link = html.escape(magic_link, quote=True)
+    escaped_support = html.escape(support_email, quote=True)
     subject = f"Verify your email for {brand}"
     text_body = (
         f"{greeting}\n\n"
         f"Welcome to {brand}. Your verification code is: {otp_code}\n"
         f"It expires in {expires_minutes} minutes.\n\n"
         f"Or verify instantly using this magic link:\n{magic_link}\n\n"
-        f"If you did not request this, you can ignore this email or contact {_build_support_email()}."
+        f"If you did not request this, you can ignore this email or contact {support_email}."
     )
     html_body = f"""
     <html>
       <body style="font-family: Arial, sans-serif; color: #0f172a; line-height: 1.5;">
-        <p>{greeting}</p>
-        <p>Welcome to {brand}. Your verification code is:</p>
-        <p style="font-size: 24px; font-weight: 700; letter-spacing: 2px;">{otp_code}</p>
+        <p>{escaped_greeting}</p>
+        <p>Welcome to {escaped_brand}. Your verification code is:</p>
+        <p style="font-size: 24px; font-weight: 700; letter-spacing: 2px;">{escaped_otp}</p>
         <p>It expires in {expires_minutes} minutes.</p>
         <p>
           Or verify instantly:
-          <a href="{magic_link}">Verify Email</a>
+          <a href="{escaped_link}">Verify Email</a>
         </p>
-        <p>If you did not request this, you can ignore this email or contact {_build_support_email()}.</p>
+        <p>If you did not request this, you can ignore this email or contact {escaped_support}.</p>
       </body>
     </html>
     """
@@ -215,8 +234,13 @@ def _render_verification_template(name: str | None, otp_code: str, magic_link: s
 
 def _render_welcome_template(name: str | None, login_url: str) -> tuple[str, str, str]:
     brand = _build_brand_prefix()
+    support_email = _build_support_email()
     subject = f"Welcome to {brand}"
     greeting = f"Hi {name}," if name else "Hi,"
+    escaped_brand = html.escape(brand, quote=True)
+    escaped_greeting = html.escape(greeting, quote=True)
+    escaped_login_url = html.escape(login_url, quote=True)
+    escaped_support = html.escape(support_email, quote=True)
     text_body = (
         f"{greeting}\n\n"
         f"Welcome to {brand}! Your account is now active.\n\n"
@@ -226,14 +250,14 @@ def _render_welcome_template(name: str | None, login_url: str) -> tuple[str, str
     html_body = f"""
     <html>
       <body style="font-family: Arial, sans-serif; color: #0f172a; line-height: 1.6;">
-        <p>{greeting}</p>
-        <p>Welcome to <strong>{brand}</strong>. Your account is now active.</p>
+        <p>{escaped_greeting}</p>
+        <p>Welcome to <strong>{escaped_brand}</strong>. Your account is now active.</p>
         <p>
-          <a href="{login_url}" style="display:inline-block;padding:12px 18px;background:#0ea5e9;color:#fff;text-decoration:none;border-radius:8px;">
+          <a href="{escaped_login_url}" style="display:inline-block;padding:12px 18px;background:#0ea5e9;color:#fff;text-decoration:none;border-radius:8px;">
             Get Started
           </a>
         </p>
-        <p>If you need help, reply to this email or contact {_build_support_email()}.</p>
+        <p>If you need help, reply to this email or contact {escaped_support}.</p>
       </body>
     </html>
     """
@@ -258,6 +282,12 @@ def _render_payment_receipt_template(
     greeting = f"Hi {name}," if name else "Hi,"
     base_amount = base_amount if base_amount is not None else amount
     gst_amount = gst_amount or 0.0
+    escaped_brand = html.escape(brand, quote=True)
+    escaped_greeting = html.escape(greeting, quote=True)
+    escaped_plan = html.escape(f"{plan.capitalize()} ({billing_cycle})", quote=True)
+    escaped_payment_id = html.escape(str(payment_id), quote=True)
+    escaped_rp_id = html.escape(str(razorpay_payment_id or "N/A"), quote=True)
+    escaped_date = html.escape(str(invoice_date), quote=True)
     text_body = (
         f"{greeting}\n\n"
         f"Thanks for your payment to {brand}.\n"
@@ -274,17 +304,17 @@ def _render_payment_receipt_template(
     html_body = f"""
     <html>
       <body style="font-family: Arial, sans-serif; color: #0f172a; line-height: 1.6;">
-        <p>{greeting}</p>
-        <p>Thanks for your payment to <strong>{brand}</strong>.</p>
+        <p>{escaped_greeting}</p>
+        <p>Thanks for your payment to <strong>{escaped_brand}</strong>.</p>
         <table cellpadding="8" cellspacing="0" style="border-collapse:collapse;border:1px solid #e2e8f0;">
-          <tr><td><strong>Plan</strong></td><td>{plan.capitalize()} ({billing_cycle})</td></tr>
+          <tr><td><strong>Plan</strong></td><td>{escaped_plan}</td></tr>
           <tr><td><strong>Amount paid</strong></td><td>₹{amount:.2f}</td></tr>
           <tr><td><strong>Base amount</strong></td><td>₹{base_amount:.2f}</td></tr>
           <tr><td><strong>Discount</strong></td><td>₹{discount_amount:.2f}</td></tr>
           <tr><td><strong>GST</strong></td><td>₹{gst_amount:.2f}</td></tr>
-          <tr><td><strong>Payment ID</strong></td><td>{payment_id}</td></tr>
-          <tr><td><strong>Razorpay ID</strong></td><td>{razorpay_payment_id or 'N/A'}</td></tr>
-          <tr><td><strong>Date</strong></td><td>{invoice_date}</td></tr>
+          <tr><td><strong>Payment ID</strong></td><td>{escaped_payment_id}</td></tr>
+          <tr><td><strong>Razorpay ID</strong></td><td>{escaped_rp_id}</td></tr>
+          <tr><td><strong>Date</strong></td><td>{escaped_date}</td></tr>
         </table>
         <p>You can review your billing history from your account dashboard.</p>
       </body>
@@ -312,6 +342,7 @@ def send_verification_email(
         template_name="verification_email",
         user_id=user_id,
         db=db,
+        raise_on_error=True,
     )
 
 

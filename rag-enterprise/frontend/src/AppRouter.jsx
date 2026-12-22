@@ -1,5 +1,5 @@
 import React from "react"
-import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom"
+import { BrowserRouter, Routes, Route, Navigate, useNavigate } from "react-router-dom"
 import App from "./App"
 import SettingsPage from "./SettingsPage"
 import HelpPage from "./HelpPage"
@@ -8,10 +8,20 @@ import PremiumWelcomePage from "./PremiumWelcomePage"
 import NotFoundPage from "./NotFoundPage"
 import ServerErrorPage from "./ServerErrorPage"
 import MeshBackground from "./MeshBackground"
+import ErrorBoundary from "./ErrorBoundary"
 import { ToastContainer } from "./Toast"
+import { PageLoader } from "./Loader"
+import axios, { API } from "./lib/api"
+
+const VALID_THEMES = new Set(["light", "dark", "system"])
 
 function getStoredThemeMode() {
-  return localStorage.getItem("theme") || "system"
+  try {
+    const mode = localStorage.getItem("theme") || "system"
+    return VALID_THEMES.has(mode) ? mode : "system"
+  } catch {
+    return "system"
+  }
 }
 
 function getSystemIsDark() {
@@ -60,125 +70,128 @@ export default function AppRouter() {
       />
       <MeshBackground resolvedTheme={resolvedTheme} />
       <BrowserRouter>
-        <Routes>
-        <Route path="/" element={<App />} />
-        <Route path="/settings" element={<SettingsPageWrapper resolvedTheme={resolvedTheme} />} />
-        <Route path="/help" element={<HelpPageWrapper resolvedTheme={resolvedTheme} />} />
-        <Route path="/upgrade" element={<UpgradePlanPageWrapper resolvedTheme={resolvedTheme} />} />
-        <Route path="/welcome" element={<PremiumWelcomePageWrapper resolvedTheme={resolvedTheme} />} />
-        <Route path="/error" element={<ServerErrorPage resolvedTheme={resolvedTheme} />} />
-        <Route path="*" element={<NotFoundPage resolvedTheme={resolvedTheme} />} />
-      </Routes>
+        <ErrorBoundary resolvedTheme={resolvedTheme}>
+          <Routes>
+            <Route path="/" element={<App />} />
+            <Route
+              path="/settings"
+              element={
+                <ProtectedRoute resolvedTheme={resolvedTheme}>
+                  {({ user, token, setUser }) => (
+                    <SettingsPage user={user} resolvedTheme={resolvedTheme} token={token} onUserUpdate={setUser} />
+                  )}
+                </ProtectedRoute>
+              }
+            />
+            <Route path="/help" element={<HelpPage resolvedTheme={resolvedTheme} />} />
+            <Route
+              path="/upgrade"
+              element={
+                <ProtectedRoute resolvedTheme={resolvedTheme}>
+                  {({ user }) => <UpgradePlanPage resolvedTheme={resolvedTheme} user={user} />}
+                </ProtectedRoute>
+              }
+            />
+            <Route
+              path="/welcome"
+              element={
+                <ProtectedRoute resolvedTheme={resolvedTheme}>
+                  {({ user }) => <PremiumWelcomePage resolvedTheme={resolvedTheme} user={user} />}
+                </ProtectedRoute>
+              }
+            />
+            <Route path="/error" element={<ServerErrorPage resolvedTheme={resolvedTheme} />} />
+            <Route path="*" element={<NotFoundPage resolvedTheme={resolvedTheme} />} />
+          </Routes>
+        </ErrorBoundary>
       </BrowserRouter>
       <ToastContainer resolvedTheme={resolvedTheme} />
     </>
   )
 }
 
-// Wrapper components that extract theme and user from App state
-function SettingsPageWrapper({ resolvedTheme }) {
-  const token = localStorage.getItem("token")
-  
-  // Fetch user data from localStorage or make API call if needed
+function ProtectedRoute({ resolvedTheme, children }) {
+  const navigate = useNavigate()
+  const [token, setToken] = React.useState(() => localStorage.getItem("token"))
   const [user, setUser] = React.useState(null)
-  
+  const [status, setStatus] = React.useState(() => (localStorage.getItem("token") ? "loading" : "unauth"))
+
   React.useEffect(() => {
-    const fetchUser = async () => {
-      if (!token) return
-      try {
-        const API = (
-          import.meta.env.PROD
-            ? import.meta.env.VITE_API_URL
-            : (import.meta.env.VITE_API_URL || "http://127.0.0.1:8000")
-        )?.replace(/\/$/, "")
-        
-        const res = await fetch(`${API}/me`, {
-          headers: { Authorization: `Bearer ${token}` }
-        })
-        const data = await res.json()
-        setUser(data)
-      } catch (err) {
-        console.error("Failed to fetch user:", err)
-      }
+    const handleExpired = () => {
+      setToken(null)
+      setUser(null)
+      setStatus("unauth")
     }
-    fetchUser()
+    window.addEventListener("docmind-auth-expired", handleExpired)
+    return () => window.removeEventListener("docmind-auth-expired", handleExpired)
+  }, [])
+
+  React.useEffect(() => {
+    if (!token) {
+      setStatus("unauth")
+      return
+    }
+    const controller = new AbortController()
+    setStatus("loading")
+    axios
+      .get(`${API}/me`, {
+        headers: { Authorization: `Bearer ${token}` },
+        signal: controller.signal,
+      })
+      .then((res) => {
+        setUser(res.data)
+        setStatus("ready")
+      })
+      .catch((err) => {
+        if (axios.isCancel(err) || err.name === "CanceledError") return
+        if (err?.response?.status === 401 || err?.response?.status === 403) {
+          localStorage.removeItem("token")
+          setToken(null)
+          setUser(null)
+          setStatus("unauth")
+        } else {
+          setStatus("error")
+        }
+      })
+
+    return () => controller.abort()
   }, [token])
-  
-  if (!token) {
+
+  if (status === "unauth") {
     return <Navigate to="/" replace />
   }
-  
-  return <SettingsPage user={user} resolvedTheme={resolvedTheme} token={token} />
-}
 
-function HelpPageWrapper({ resolvedTheme }) {
-  return <HelpPage resolvedTheme={resolvedTheme} />
-}
-
-function UpgradePlanPageWrapper({ resolvedTheme }) {
-  const token = localStorage.getItem("token")
-  
-  const [user, setUser] = React.useState(null)
-  
-  React.useEffect(() => {
-    const fetchUser = async () => {
-      if (!token) return
-      try {
-        const API = (
-          import.meta.env.PROD
-            ? import.meta.env.VITE_API_URL
-            : (import.meta.env.VITE_API_URL || "http://127.0.0.1:8000")
-        )?.replace(/\/$/, "")
-        
-        const res = await fetch(`${API}/me`, {
-          headers: { Authorization: `Bearer ${token}` }
-        })
-        const data = await res.json()
-        setUser(data)
-      } catch (err) {
-        console.error("Failed to fetch user:", err)
-      }
-    }
-    fetchUser()
-  }, [token])
-  
-  if (!token) {
-    return <Navigate to="/" replace />
+  if (status === "loading") {
+    return <PageLoader theme={resolvedTheme} message="Loading your account..." />
   }
-  
-  return <UpgradePlanPage resolvedTheme={resolvedTheme} user={user} />
-}
 
-function PremiumWelcomePageWrapper({ resolvedTheme }) {
-  const token = localStorage.getItem("token")
-  
-  const [user, setUser] = React.useState(null)
-  
-  React.useEffect(() => {
-    const fetchUser = async () => {
-      if (!token) return
-      try {
-        const API = (
-          import.meta.env.PROD
-            ? import.meta.env.VITE_API_URL
-            : (import.meta.env.VITE_API_URL || "http://127.0.0.1:8000")
-        )?.replace(/\/$/, "")
-        
-        const res = await fetch(`${API}/me`, {
-          headers: { Authorization: `Bearer ${token}` }
-        })
-        const data = await res.json()
-        setUser(data)
-      } catch (err) {
-        console.error("Failed to fetch user:", err)
-      }
-    }
-    fetchUser()
-  }, [token])
-  
-  if (!token) {
-    return <Navigate to="/" replace />
+  if (status === "error" || !user) {
+    const isDark = resolvedTheme === "dark"
+    return (
+      <div className={`min-h-[100dvh] flex flex-col items-center justify-center px-6 text-center ${isDark ? "text-white" : "text-slate-900"}`}>
+        <p className="text-lg font-semibold mb-2">Unable to load your account</p>
+        <p className={`text-sm mb-6 ${isDark ? "text-slate-400" : "text-slate-600"}`}>
+          Check your connection or return to the dashboard.
+        </p>
+        <div className="flex flex-col sm:flex-row gap-3">
+          <button
+            type="button"
+            onClick={() => window.location.reload()}
+            className="px-5 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-sm font-medium"
+          >
+            Retry
+          </button>
+          <button
+            type="button"
+            onClick={() => navigate("/")}
+            className={`px-5 py-2.5 rounded-lg text-sm font-medium border ${isDark ? "border-white/15 bg-white/8 text-white" : "border-slate-300 bg-white text-slate-700"}`}
+          >
+            Back to Home
+          </button>
+        </div>
+      </div>
+    )
   }
-  
-  return <PremiumWelcomePage resolvedTheme={resolvedTheme} user={user} />
+
+  return children({ user, token, setUser })
 }

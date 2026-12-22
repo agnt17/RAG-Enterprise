@@ -9,10 +9,19 @@ export const Spinner = ({ size = "md", className = "" }) => {
   )
 }
 
+const ROUNDED_MAP = {
+  sm: "rounded-sm",
+  md: "rounded-md",
+  lg: "rounded-lg",
+  xl: "rounded-xl",
+  "2xl": "rounded-2xl",
+  full: "rounded-full",
+}
+
 // ── Skeleton shimmer block ────────────────────────────────
 export const Skeleton = ({ width = "100%", height = 16, rounded = "lg", dark = false, className = "" }) => (
   <div
-    className={`rounded-${rounded} ${dark ? "skeleton-dark" : "skeleton-light"} ${className}`}
+    className={`${ROUNDED_MAP[rounded] || "rounded-lg"} ${dark ? "skeleton-dark" : "skeleton-light"} ${className}`}
     style={{ width, height }}
   />
 )
@@ -21,10 +30,10 @@ export const Skeleton = ({ width = "100%", height = 16, rounded = "lg", dark = f
 export const PageLoader = ({ theme = "dark", message = "Loading..." }) => {
   const isDark = theme === "dark"
   return (
-    <div className={`min-h-screen flex items-center justify-center ${isDark ? "bg-[#000000]" : "bg-[#f5f5f7]"}`}>
+    <div className={`min-h-[100dvh] flex items-center justify-center ${isDark ? "bg-[#000000]" : "bg-[#f5f5f7]"}`}>
       <div className="flex flex-col items-center gap-4">
         <Spinner size="xl" className={isDark ? "text-blue-400" : "text-blue-600"} />
-        <p className={`text-sm ${isDark ? "text-[#86868b]" : "text-[#86868b]"}`}>{message}</p>
+        <p className={`text-sm ${isDark ? "text-[#a1a1aa]" : "text-slate-600"}`}>{message}</p>
       </div>
     </div>
   )

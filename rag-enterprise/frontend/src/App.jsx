@@ -1,11 +1,10 @@
-import { useState, useEffect, useCallback } from "react"
-import axios from "axios"
+import { useState, useEffect, useCallback, useRef } from "react"
 import { motion, AnimatePresence } from "framer-motion"
 import { FileText } from "lucide-react"
 import AuthPage from "./AuthPage"
-import { toast } from "./Toast"
+import { toast } from "./lib/toast"
 
-import { API } from "./lib/api"
+import axios, { API } from "./lib/api"
 import { themes } from "./lib/themes"
 import { getTime, formatTimestamp } from "./lib/utils"
 import Sidebar from "./components/Sidebar"
@@ -29,16 +28,23 @@ function useSystemTheme() {
   return isDark
 }
 
+const VALID_THEMES = new Set(["dark", "light", "system"])
+
 // ── Main App ───────────────────────────────────────────────
 export default function App() {
-  const [themeMode, setThemeMode] = useState(() => localStorage.getItem("theme") || "system")
+  const [themeMode, setThemeMode] = useState(() => {
+    const saved = localStorage.getItem("theme")
+    return VALID_THEMES.has(saved) ? saved : "system"
+  })
   const systemIsDark = useSystemTheme()
   const [messages, setMessages] = useState([])
   const [question, setQuestion] = useState("")
   const [uploading, setUploading] = useState(false)
   const [uploadedFile, setUploadedFile] = useState(null)
   const [loading, setLoading] = useState(false)
-  const [appLoading, setAppLoading] = useState(true)
+  const [appLoading, setAppLoading] = useState(() => Boolean(localStorage.getItem("token")))
+  const [bootError, setBootError] = useState(null)
+  const [bootRetryTick, setBootRetryTick] = useState(0)
   const [documents, setDocuments] = useState([])
   const [switching, setSwitching] = useState(false)
   const [processingDocIds, setProcessingDocIds] = useState([])
@@ -46,8 +52,14 @@ export default function App() {
   const [openMenuId, setOpenMenuId] = useState(null)
   const [sourceModal, setSourceModal] = useState(null)
 
-  const [token, setToken] = useState(localStorage.getItem("token"))
+  const [token, setToken] = useState(() => localStorage.getItem("token"))
   const [user, setUser] = useState(null)
+  const activeDocIdRef = useRef(null)
+  const chatInputRef = useRef(null)
+
+  useEffect(() => {
+    activeDocIdRef.current = uploadedFile?.id || null
+  }, [uploadedFile?.id])
 
   const resolvedTheme = themeMode === "system" ? (systemIsDark ? "dark" : "light") : themeMode
   const t = themes[resolvedTheme]
@@ -58,11 +70,10 @@ export default function App() {
     window.dispatchEvent(new CustomEvent("docmind-theme-change", { detail: { themeMode } }))
   }, [themeMode])
 
-  // Sidebar responsive
+  // Sidebar responsive on breakpoint transitions
   useEffect(() => {
     const mq = window.matchMedia("(min-width: 1024px)")
-    const sync = () => setSidebarOpen(mq.matches)
-    sync()
+    const sync = (e) => setSidebarOpen(e.matches)
     mq.addEventListener("change", sync)
     return () => mq.removeEventListener("change", sync)
   }, [])
@@ -75,26 +86,39 @@ export default function App() {
     return () => window.removeEventListener("click", close)
   }, [openMenuId])
 
-  const loadDocuments = useCallback(async () => {
-    try {
-      const res = await axios.get(`${API}/documents`)
-      const docs = res.data.documents || []
-      setDocuments(docs)
-      setProcessingDocIds(docs.filter(d => d.status === "pending").map(d => d.id))
-    } catch { /* silent */ }
+  const handleLogout = useCallback(() => {
+    localStorage.removeItem("token")
+    setToken(null); setUser(null)
+    setMessages([]); setUploadedFile(null); setDocuments([])
+    setProcessingDocIds([])
+    setBootError(null)
   }, [])
 
-  // On mount: verify token → load history → load documents
   useEffect(() => {
-    if (!token) { setAppLoading(false); return }
+    const onExpired = () => {
+      toast.error("Session expired. Please sign in again.")
+      handleLogout()
+    }
+    window.addEventListener("docmind-auth-expired", onExpired)
+    return () => window.removeEventListener("docmind-auth-expired", onExpired)
+  }, [handleLogout])
 
-    axios.get(`${API}/me`, { headers: { Authorization: `Bearer ${token}` } })
-      .then(res => {
-        setUser(res.data)
-        return axios.get(`${API}/history`, { headers: { Authorization: `Bearer ${token}` } })
-      })
-      .then(res => {
-        const { messages: saved, document: savedDoc } = res.data
+  // On mount / token change: verify token → load history → load documents
+  useEffect(() => {
+    if (!token) return
+    const controller = new AbortController()
+    let active = true
+
+    Promise.all([
+      axios.get(`${API}/me`, { headers: { Authorization: `Bearer ${token}` }, signal: controller.signal }),
+      axios.get(`${API}/history`, { headers: { Authorization: `Bearer ${token}` }, signal: controller.signal }),
+      axios.get(`${API}/documents`, { headers: { Authorization: `Bearer ${token}` }, signal: controller.signal }),
+    ])
+      .then(([meRes, histRes, docsRes]) => {
+        if (!active) return
+        setBootError(null)
+        setUser(meRes.data)
+        const { messages: saved, document: savedDoc } = histRes.data
         if (saved?.length > 0) {
           setMessages(saved.map(m => ({
             role: m.type === "human" ? "user" : "ai",
@@ -102,18 +126,36 @@ export default function App() {
             sources: m.sources || [],
             time: formatTimestamp(m.timestamp)
           })))
+        } else {
+          setMessages([])
         }
-        if (savedDoc) setUploadedFile(savedDoc)
-        return axios.get(`${API}/documents`, { headers: { Authorization: `Bearer ${token}` } })
-      })
-      .then(res => {
-        const docs = res.data.documents || []
+        setUploadedFile(savedDoc || null)
+        const docs = docsRes.data.documents || []
         setDocuments(docs)
         setProcessingDocIds(docs.filter(d => d.status === "pending").map(d => d.id))
       })
-      .catch(() => { localStorage.removeItem("token"); setToken(null); setUser(null) })
-      .finally(() => setAppLoading(false))
-  }, [token])
+      .catch((err) => {
+        if (!active || err.name === "CanceledError" || axios.isCancel(err)) return
+        const status = err?.response?.status
+        if (status === 401 || status === 403) {
+          localStorage.removeItem("token")
+          setToken(null)
+          setUser(null)
+        } else {
+          setBootError(
+            err?.response?.data?.detail || "Unable to connect to DocMind right now. Check your connection and try again."
+          )
+        }
+      })
+      .finally(() => {
+        if (active) setAppLoading(false)
+      })
+
+    return () => {
+      active = false
+      controller.abort()
+    }
+  }, [token, bootRetryTick])
 
   // Attach token to all axios requests
   useEffect(() => {
@@ -126,8 +168,18 @@ export default function App() {
     if (processingDocIds.length === 0 || !token) return
 
     let cancelled = false
+    let pollCount = 0
+    const MAX_POLLS = 60
 
     const pollStatuses = async () => {
+      if (document.hidden) return
+      pollCount += 1
+      if (pollCount > MAX_POLLS) {
+        clearInterval(interval)
+        toast.info("Document indexing is still running. Refresh or reopen in a moment to check status.")
+        return
+      }
+
       const checks = await Promise.allSettled(
         processingDocIds.map(async (docId) => {
           const res = await axios.get(`${API}/documents/${docId}/status`)
@@ -183,31 +235,51 @@ export default function App() {
       }
     }
 
+    const onVisibilityChange = () => {
+      if (!document.hidden && !cancelled) pollStatuses()
+    }
+    document.addEventListener("visibilitychange", onVisibilityChange)
+
     pollStatuses()
     const interval = setInterval(pollStatuses, 2000)
     return () => {
       cancelled = true
       clearInterval(interval)
+      document.removeEventListener("visibilitychange", onVisibilityChange)
     }
   }, [processingDocIds, token])
 
   // ── Auth ─────────────────────────────────────────────────
-  const handleLogin = (tok, userData) => {
+  const handleLogin = useCallback((tok, userData) => {
     localStorage.setItem("token", tok)
+    setAppLoading(false)
+    setBootError(null)
     setToken(tok)
     setUser(userData)
-  }
-  const handleLogout = () => {
-    localStorage.removeItem("token")
-    setToken(null); setUser(null)
-    setMessages([]); setUploadedFile(null); setDocuments([])
-    setProcessingDocIds([])
-  }
+  }, [])
 
   // ── Upload ───────────────────────────────────────────────
   const uploadPDF = async (e) => {
-    const file = e.target.files[0]
+    const file = e.target.files?.[0]
     if (!file) return
+    const isPdf = file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf")
+    if (!isPdf) {
+      toast.error("Only PDF files are supported.")
+      e.target.value = ""
+      return
+    }
+    if (file.size <= 0) {
+      toast.error("The selected PDF file is empty.")
+      e.target.value = ""
+      return
+    }
+    const maxMb = user?.limits?.max_file_size_mb
+    if (typeof maxMb === "number" && maxMb > 0 && file.size > maxMb * 1024 * 1024) {
+      toast.error(`File exceeds your ${maxMb} MB plan limit.`)
+      e.target.value = ""
+      return
+    }
+
     setUploading(true)
     const form = new FormData()
     form.append("file", file)
@@ -233,6 +305,7 @@ export default function App() {
         time: getTime()
       }])
       setProcessingDocIds(prev => (prev.includes(docId) ? prev : [...prev, docId]))
+      if (window.innerWidth < 1024) setSidebarOpen(false)
     } catch (err) {
       const s = err.response?.status
       const d = err.response?.data?.detail
@@ -240,9 +313,9 @@ export default function App() {
         toast.error(d.message)
         toast.info("Upgrade your plan for more documents!", { duration: 5000 })
       } else if (s === 429) {
-        toast.error("Upload limit reached. Max 10/day.")
-      } else if (s === 400) {
-        toast.error(typeof d === 'string' ? d : d?.message || "Invalid file.")
+        toast.error("Upload limit reached. Please try again later.")
+      } else if (typeof d === "string" || d?.message) {
+        toast.error(typeof d === "string" ? d : d.message)
       } else {
         toast.error("Upload failed. Check your connection.")
       }
@@ -253,11 +326,13 @@ export default function App() {
 
   // ── Switch document ──────────────────────────────────────
   const switchDocument = async (doc) => {
-    if (uploadedFile?.id === doc.id) return
+    if (uploadedFile?.id === doc.id || switching || loading) return
+    setOpenMenuId(null)
+    if (window.innerWidth < 1024) setSidebarOpen(false)
     setSwitching(true)
     try {
       const res = await axios.post(`${API}/documents/${doc.id}/activate`)
-      const { messages: saved, document: savedDoc } = res.data
+      const { messages: saved = [], document: savedDoc } = res.data
       setUploadedFile(savedDoc)
       setMessages(saved.length > 0
         ? saved.map(m => ({
@@ -277,20 +352,37 @@ export default function App() {
   // ── Document actions ─────────────────────────────────────
   const previewDocument = async (doc, e) => {
     e.stopPropagation()
+    const previewWindow = window.open("", "_blank")
+    if (previewWindow) previewWindow.opener = null
     try {
       const res = await axios.get(`${API}/files/${doc.id}`)
-      window.open(res.data.url, "_blank")
-    } catch { toast.error("Could not preview document") }
+      const targetUrl = new URL(res.data?.url || "", window.location.origin)
+      if (!["http:", "https:"].includes(targetUrl.protocol)) {
+        throw new Error("Invalid preview URL")
+      }
+      if (previewWindow) {
+        previewWindow.location.href = targetUrl.href
+      } else {
+        window.open(targetUrl.href, "_blank", "noopener,noreferrer")
+      }
+    } catch {
+      if (previewWindow) previewWindow.close()
+      toast.error("Could not preview document")
+    }
   }
 
   const downloadDocument = async (doc, e) => {
     e.stopPropagation()
     try {
-      const res = await axios.get(`${API}/files/${doc.id}`)
+      const res = await axios.get(`${API}/files/${doc.id}/download`, { responseType: "blob" })
+      const blobUrl = URL.createObjectURL(res.data)
       const a = document.createElement("a")
-      a.href = res.data.url
-      a.download = doc.filename
+      a.href = blobUrl
+      a.download = doc.filename || "document.pdf"
+      document.body.appendChild(a)
       a.click()
+      a.remove()
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 1000)
     } catch { toast.error("Could not download document") }
   }
 
@@ -302,9 +394,10 @@ export default function App() {
       setDocuments(prev => prev.filter(d => d.id !== doc.id))
       setProcessingDocIds(prev => prev.filter(id => id !== doc.id))
       if (res.data.new_active) {
+        const nextMsgs = res.data.messages || []
         setUploadedFile(res.data.new_active)
-        setMessages(res.data.messages.length > 0
-          ? res.data.messages.map(m => ({
+        setMessages(nextMsgs.length > 0
+          ? nextMsgs.map(m => ({
               role: m.type === "human" ? "user" : "ai",
               text: m.content,
               sources: m.sources || [],
@@ -323,11 +416,13 @@ export default function App() {
 
   // ── Send query ───────────────────────────────────────────
   const sendQuery = async (q) => {
+    const requestDocId = uploadedFile?.id || null
     setMessages(prev => [...prev, { role: "user", text: q, sources: [], time: getTime() }])
     setQuestion("")
     setLoading(true)
     try {
       const res = await axios.post(`${API}/query`, { question: q })
+      if (activeDocIdRef.current !== requestDocId) return
       setMessages(prev => [...prev, {
         role: "ai",
         text: res.data.answer,
@@ -335,16 +430,22 @@ export default function App() {
         time: getTime()
       }])
     } catch (err) {
+      if (activeDocIdRef.current !== requestDocId) return
       let msg = "Something went wrong. Please try again."
-      if (err.response?.status === 403 && err.response?.data?.detail?.upgrade_required) {
-        const detail = err.response.data.detail
+      const detail = err.response?.data?.detail
+      if (err.response?.status === 403 && detail?.upgrade_required) {
         msg = `${detail.message}\n\n[Upgrade your plan](/upgrade) to continue asking questions.`
       } else if (err.response?.status === 429) {
         msg = "Daily query limit reached. Upgrade to Pro for more."
+      } else if (typeof detail === "string" && detail) {
+        msg = detail
+      } else if (detail?.message) {
+        msg = detail.message
       }
       setMessages(prev => [...prev, { role: "ai", text: msg, sources: [], time: getTime() }])
+    } finally {
+      setLoading(false)
     }
-    setLoading(false)
   }
 
   const sendMessage = () => {
@@ -399,7 +500,7 @@ export default function App() {
         {!appLoading && !token && (
           <motion.div
             key="auth"
-            className="fixed inset-0"
+            className="fixed inset-0 overflow-y-auto overscroll-y-contain"
             initial={{ opacity: 0, scale: 0.97, y: 8 }}
             animate={{ opacity: 1, scale: 1, y: 0 }}
             exit={{ opacity: 0, scale: 0.96 }}
@@ -409,8 +510,44 @@ export default function App() {
           </motion.div>
         )}
 
+        {/* Transient boot error fallback */}
+        {!appLoading && token && bootError && (
+          <motion.div
+            key="boot-error"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className={`min-h-[100dvh] flex items-center justify-center px-4 ${t.page}`}
+          >
+            <div className={`max-w-md w-full rounded-2xl border p-6 text-center ${resolvedTheme === "dark" ? "bg-slate-950/80 border-white/12 text-slate-100" : "bg-white border-slate-200 text-slate-900 shadow-lg"}`}>
+              <h2 className="text-lg font-semibold mb-2">Connection issue</h2>
+              <p className={`text-sm mb-5 ${t.subtext}`}>{bootError}</p>
+              <div className="flex flex-col sm:flex-row gap-2.5 justify-center">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAppLoading(true)
+                    setBootError(null)
+                    setBootRetryTick(v => v + 1)
+                  }}
+                  className="px-4 py-2 rounded-xl text-sm font-medium bg-indigo-600 text-white hover:bg-indigo-500 transition-colors cursor-pointer"
+                >
+                  Retry
+                </button>
+                <button
+                  type="button"
+                  onClick={handleLogout}
+                  className={`px-4 py-2 rounded-xl text-sm font-medium border transition-colors cursor-pointer ${resolvedTheme === "dark" ? "border-white/15 hover:bg-white/5" : "border-slate-200 hover:bg-slate-50"}`}
+                >
+                  Sign out
+                </button>
+              </div>
+            </div>
+          </motion.div>
+        )}
+
         {/* Main app */}
-        {!appLoading && token && (
+        {!appLoading && token && !bootError && (
           <motion.div
             key="app"
             initial={{ opacity: 0, y: 16 }}
@@ -422,7 +559,6 @@ export default function App() {
               sidebarOpen={sidebarOpen}
               setSidebarOpen={setSidebarOpen}
               documents={documents}
-              uploadedFile={uploadedFile}
               switching={switching}
               uploading={uploading}
               resolvedTheme={resolvedTheme}
@@ -473,9 +609,13 @@ export default function App() {
                   loading={loading}
                   resolvedTheme={resolvedTheme}
                   t={t}
-                  onSendQuery={sendQuery}
+                  onFillPrompt={(promptText) => {
+                    setQuestion(promptText)
+                    requestAnimationFrame(() => chatInputRef.current?.focus())
+                  }}
                 />
                 <ChatInput
+                  inputRef={chatInputRef}
                   question={question}
                   setQuestion={setQuestion}
                   onSend={sendMessage}
@@ -485,7 +625,7 @@ export default function App() {
                   t={t}
                   resolvedTheme={resolvedTheme}
                 />
-                <p className={`text-center text-xs ${t.subtext} mt-2 opacity-40`}>
+                <p className={`text-center text-xs ${t.subtext} mt-2 opacity-70`}>
                   Powered by LLaMA-3.3-70b · Pinecone · Cohere
                 </p>
               </div>

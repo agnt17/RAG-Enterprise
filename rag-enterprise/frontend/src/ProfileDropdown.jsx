@@ -10,10 +10,22 @@ const BUG_REPORT_FORM_URL = "https://forms.gle/S43zCLiQEQDZyQAs8"
 export default function ProfileDropdown({ user, onLogout, resolvedTheme = "dark", themeMode, setThemeMode }) {
   const [isOpen, setIsOpen] = useState(false)
   const [showThemeMenu, setShowThemeMenu] = useState(false)
+  const [failedPictureUrl, setFailedPictureUrl] = useState(null)
+  const [isDesktop, setIsDesktop] = useState(() => window.innerWidth >= 1024)
   const [themePos, setThemePos] = useState({ top: 0, left: 0 })
   const dropdownRef = useRef(null)
   const themeRowRef = useRef(null)
   const navigate = useNavigate()
+
+  useEffect(() => {
+    const mq = window.matchMedia("(min-width: 1024px)")
+    const onChange = (e) => {
+      setIsDesktop(e.matches)
+      setShowThemeMenu(false)
+    }
+    mq.addEventListener("change", onChange)
+    return () => mq.removeEventListener("change", onChange)
+  }, [])
 
   useEffect(() => {
     const handleOutside = (e) => {
@@ -22,14 +34,24 @@ export default function ProfileDropdown({ user, onLogout, resolvedTheme = "dark"
         setShowThemeMenu(false)
       }
     }
+    const handleKey = (e) => {
+      if (e.key === "Escape") {
+        setIsOpen(false)
+        setShowThemeMenu(false)
+      }
+    }
     if (isOpen) {
       document.addEventListener("mousedown", handleOutside)
-      return () => document.removeEventListener("mousedown", handleOutside)
+      document.addEventListener("keydown", handleKey)
+      return () => {
+        document.removeEventListener("mousedown", handleOutside)
+        document.removeEventListener("keydown", handleKey)
+      }
     }
   }, [isOpen])
 
   useEffect(() => {
-    if (!showThemeMenu) return
+    if (!showThemeMenu || !isDesktop) return
     const closeThemeMenu = () => setShowThemeMenu(false)
     window.addEventListener("resize", closeThemeMenu)
     window.addEventListener("scroll", closeThemeMenu, true)
@@ -37,9 +59,13 @@ export default function ProfileDropdown({ user, onLogout, resolvedTheme = "dark"
       window.removeEventListener("resize", closeThemeMenu)
       window.removeEventListener("scroll", closeThemeMenu, true)
     }
-  }, [showThemeMenu])
+  }, [showThemeMenu, isDesktop])
 
   const toggleTheme = () => {
+    if (!isDesktop) {
+      setShowThemeMenu(v => !v)
+      return
+    }
     if (!themeRowRef.current) return
     const rect = themeRowRef.current.getBoundingClientRect()
     const menuWidth = 160
@@ -85,17 +111,28 @@ export default function ProfileDropdown({ user, onLogout, resolvedTheme = "dark"
 
   const currentThemeLabel = themeOptions.find(t => t.key === themeMode)?.label
 
+  const showAvatarImg = Boolean(user?.picture) && failedPictureUrl !== user.picture
+
   return (
     <div className="relative" ref={dropdownRef}>
       {/* Profile trigger */}
       <motion.button
+        type="button"
+        aria-haspopup="menu"
+        aria-expanded={isOpen}
         onClick={() => { setIsOpen(v => !v); setShowThemeMenu(false) }}
         {...btnSubtle}
         className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl transition-colors duration-150 cursor-pointer
           ${isDark ? "hover:bg-white/8" : "hover:bg-black/4"}`}
       >
-        {user?.picture ? (
-          <img src={user.picture} alt="avatar" className="w-8 h-8 rounded-full object-cover shrink-0" />
+        {showAvatarImg ? (
+          <img
+            src={user.picture}
+            alt="avatar"
+            referrerPolicy="no-referrer"
+            onError={() => setFailedPictureUrl(user.picture)}
+            className="w-8 h-8 rounded-full object-cover shrink-0"
+          />
         ) : (
           <div className="w-8 h-8 rounded-full bg-[#0071e3] flex items-center justify-center text-white text-xs font-bold shrink-0">
             {(user?.name || user?.email || "U")[0].toUpperCase()}
@@ -111,15 +148,16 @@ export default function ProfileDropdown({ user, onLogout, resolvedTheme = "dark"
         </div>
       </motion.button>
 
-      {/* Main dropdown — half inside sidebar, half outside */}
+      {/* Main dropdown */}
       <AnimatePresence>
         {isOpen && (
           <motion.div
+            role="menu"
             initial={{ opacity: 0, y: 8, scale: 0.96 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: 6, scale: 0.97 }}
             transition={{ duration: 0.18, ease: [0.4, 0, 0.2, 1] }}
-            className={`absolute bottom-full mb-2 z-50 rounded-2xl shadow-2xl border overflow-hidden
+            className={`absolute bottom-full mb-2 z-50 rounded-2xl shadow-2xl border overflow-y-auto max-h-[calc(100dvh-5rem)]
               w-[min(88vw,15rem)] sm:w-60 right-0 sm:right-auto sm:left-0 lg:left-full lg:-translate-x-1/2
               ${isDark
                 ? "bg-[#1c1c1e] border-white/10"
@@ -127,13 +165,15 @@ export default function ProfileDropdown({ user, onLogout, resolvedTheme = "dark"
           >
             {/* Email header */}
             <div className={`px-4 py-2.5 border-b ${isDark ? "border-white/8" : "border-slate-100"}`}>
-              <p className={`text-xs truncate ${isDark ? "text-[#86868b]" : "text-[#86868b]"}`}>{user?.email}</p>
+              <p className={`text-xs truncate ${isDark ? "text-[#9ca3af]" : "text-[#86868b]"}`}>{user?.email}</p>
             </div>
 
             <div className="py-1.5">
               {menuItems.map(item => (
                 <motion.button
                   key={item.label}
+                  type="button"
+                  role="menuitem"
                   whileHover={{ x: 2 }}
                   transition={ease.springGentle}
                   onClick={item.action}
@@ -144,9 +184,12 @@ export default function ProfileDropdown({ user, onLogout, resolvedTheme = "dark"
                 </motion.button>
               ))}
 
-              {/* Theme row — opens flyout to the right */}
+              {/* Theme row — opens inline accordion on mobile/tablet, flyout portal on desktop */}
               <motion.button
                 ref={themeRowRef}
+                type="button"
+                role="menuitem"
+                aria-expanded={showThemeMenu}
                 whileHover={{ x: 2 }}
                 transition={ease.springGentle}
                 onClick={toggleTheme}
@@ -157,12 +200,35 @@ export default function ProfileDropdown({ user, onLogout, resolvedTheme = "dark"
                 <span className={`text-xs mr-1 ${isDark ? "text-[#cbd5e1]" : "text-[#86868b]"}`}>
                   {currentThemeLabel}
                 </span>
-                <ChevronRight size={13} className={`transition-opacity duration-150 ${showThemeMenu ? "opacity-100" : "opacity-40"}`} />
+                <ChevronRight size={13} className={`transition-transform duration-150 ${showThemeMenu ? (isDesktop ? "opacity-100" : "rotate-90 opacity-100") : "opacity-40"}`} />
               </motion.button>
+
+              {showThemeMenu && !isDesktop && (
+                <div className={`mx-2 my-1 rounded-xl border overflow-hidden ${isDark ? "bg-black/30 border-white/8" : "bg-slate-50 border-slate-200/80"}`}>
+                  {themeOptions.map(({ key, label, icon }) => (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => { setThemeMode(key); setShowThemeMenu(false); setIsOpen(false) }}
+                      className={`w-full flex items-center gap-2.5 px-3 py-2 text-xs transition-colors duration-100 cursor-pointer
+                        ${themeMode === key
+                          ? isDark ? "bg-[#0a84ff]/15 text-[#0a84ff] font-medium" : "bg-[#0071e3]/8 text-[#0071e3] font-medium"
+                          : isDark ? "hover:bg-white/6 text-[#f5f5f7]/75" : "hover:bg-black/4 text-slate-600"
+                        }`}
+                    >
+                      {icon}
+                      <span className="flex-1 text-left">{label}</span>
+                      {themeMode === key && <Check size={12} />}
+                    </button>
+                  ))}
+                </div>
+              )}
 
               <div className={`my-1 border-t mx-3 ${isDark ? "border-white/8" : "border-slate-100"}`} />
 
               <motion.button
+                type="button"
+                role="menuitem"
                 whileHover={{ x: 2 }}
                 transition={ease.springGentle}
                 onClick={logout}
@@ -177,8 +243,8 @@ export default function ProfileDropdown({ user, onLogout, resolvedTheme = "dark"
         )}
       </AnimatePresence>
 
-      {/* Theme flyout — portal, no AnimatePresence (breaks portals) */}
-      {showThemeMenu && createPortal(
+      {/* Theme flyout — desktop portal */}
+      {showThemeMenu && isDesktop && createPortal(
         <motion.div
           initial={{ opacity: 0, x: -6, scale: 0.96 }}
           animate={{ opacity: 1, x: 0, scale: 1 }}

@@ -14,9 +14,14 @@
       a { color: #0369a1; text-decoration: none; }
       a:hover { text-decoration: underline; }
       .meta { color: #475569; font-size: 14px; }
-      table { width: 100%; border-collapse: collapse; margin-top: 10px; }
+      .table-scroll { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+      table { width: 100%; border-collapse: collapse; margin-top: 10px; min-width: 560px; }
       th, td { border: 1px solid #e2e8f0; padding: 10px; text-align: left; vertical-align: top; }
       th { background: #f1f5f9; }
+      @media (max-width: 640px) {
+        .wrap { margin: 20px auto; padding: 0 12px; }
+        .card { padding: 18px; }
+      }
     </style>
   </head>
   <body>
@@ -37,6 +42,7 @@
         </ul>
 
         <h2>2. Retention by Data Category</h2>
+        <div class="table-scroll">
         <table>
           <thead>
             <tr>
@@ -85,6 +91,7 @@
             </tr>
           </tbody>
         </table>
+        </div>
 
         <h2>3. Document Deletion Behavior</h2>
         <p>
