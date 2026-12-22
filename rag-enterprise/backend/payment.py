@@ -74,7 +74,8 @@ def calculate_proration(
     plan_expires_at: datetime,
     new_plan: str,
     new_billing_cycle: str,
-    actual_amount_paid: float = None  # The actual amount user paid for current plan (including GST, after discounts)
+    actual_amount_paid: float = None,  # Actual pre-GST amount paid for current plan (after discounts)
+    current_cycle_days: int | None = None,
 ) -> dict:
     """
     Calculate proration credit when upgrading plans.
@@ -121,37 +122,31 @@ def calculate_proration(
         }
     
     # Calculate remaining days in current plan
-    if plan_expires_at <= now:
-        # Plan already expired, no credit
+    if plan_expires_at <= now or current_plan not in PLAN_PRICES:
+        # Plan already expired or non-standard tier, no proration credit
         days_remaining = 0
         credit = 0
         credit_percentage = 0
         current_plan_value = 0
     else:
-        # Total days in current billing cycle
-        if current_billing_cycle == "yearly":
-            total_days = 365
-        else:  # monthly
-            total_days = 30
-        
+        # Total days in current billing cycle (supports extended cycles from prior credit)
+        default_days = 365 if current_billing_cycle == "yearly" else 30
+        derived_days = (plan_expires_at - plan_started_at).days if plan_started_at else default_days
+        total_days = max(current_cycle_days or 0, derived_days, default_days)
+
         # Days remaining until expiry
-        days_remaining = (plan_expires_at - now).days
-        
-        # Ensure we don't exceed total days (in case of edge cases)
-        days_remaining = min(days_remaining, total_days)
-        
+        days_remaining = min(max(0, (plan_expires_at - now).days), total_days)
+
         # Calculate credit percentage
         credit_percentage = round((days_remaining / total_days) * 100, 1)
-        
-        # CRITICAL: Use actual amount paid, not base plan price
-        # This prevents exploit where users use coupons and get credit for full price
-        if actual_amount_paid is not None and actual_amount_paid > 0:
-            # Use what user actually paid (already includes GST, after discounts)
+
+        # CRITICAL: Use actual amount paid (including 0.0 when 100% discounted),
+        # only falling back to list price if no payment record exists at all.
+        if actual_amount_paid is not None and actual_amount_paid >= 0:
             current_plan_value = actual_amount_paid
         else:
-            # Fallback to base plan price (shouldn't happen for paid users)
             current_plan_value = PLAN_PRICES[current_plan][current_billing_cycle] / 100
-        
+
         # Credit = unused portion of what user ACTUALLY PAID
         credit = round((days_remaining / total_days) * current_plan_value, 2)
     
@@ -220,10 +215,10 @@ def create_order(plan: str, billing_cycle: str, user_email: str, amount_paise: i
         gst = round(base * GST_RATE)
         amount = base + gst
     
-    # Receipt must be <= 40 chars, use short format with timestamp
-    import time
+    # Receipt must be <= 40 chars, use collision-free UUID suffix
+    import uuid
     short_cycle = "y" if billing_cycle == "yearly" else "m"
-    receipt = f"{plan}_{short_cycle}_{int(time.time())}"
+    receipt = f"{plan}_{short_cycle}_{uuid.uuid4().hex[:12]}"
     
     order_data = {
         "amount": amount,
@@ -258,6 +253,27 @@ def verify_payment_signature(order_id: str, payment_id: str, signature: str) -> 
     ).hexdigest()
     
     return hmac.compare_digest(generated_signature, signature)
+
+
+def verify_webhook_signature(payload_body: bytes, signature: str) -> bool:
+    """Verify Razorpay webhook signature using RAZORPAY_WEBHOOK_SECRET."""
+    webhook_secret = (os.getenv("RAZORPAY_WEBHOOK_SECRET") or "").strip()
+    if not webhook_secret or not signature:
+        return False
+    expected = hmac.new(
+        webhook_secret.encode("utf-8"),
+        payload_body,
+        hashlib.sha256,
+    ).hexdigest()
+    return hmac.compare_digest(expected, signature)
+
+
+def fetch_razorpay_payment(payment_id: str) -> dict | None:
+    """Fetch payment details from Razorpay API when client is configured."""
+    client = get_razorpay_client()
+    if not client or not payment_id:
+        return None
+    return client.payment.fetch(payment_id)
 
 
 def calculate_expiry_date(billing_cycle: str, from_date: datetime = None) -> datetime:

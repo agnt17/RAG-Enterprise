@@ -1,28 +1,27 @@
 import { useEffect, useState } from "react"
 import { GoogleLogin } from "@react-oauth/google"
-import axios from "axios"
 import { motion, AnimatePresence } from "framer-motion"
+import axios, { API } from "./lib/api"
 import { ButtonLoader } from "./Loader"
-import { toast } from "./Toast"
+import { toast } from "./lib/toast"
 import { staggerContainer, staggerItem, ease } from "./lib/animations"
-
-const API = (
-  import.meta.env.PROD
-    ? import.meta.env.VITE_API_URL
-    : (import.meta.env.VITE_API_URL || "http://127.0.0.1:8000")
-)?.replace(/\/$/, "")
 
 export default function AuthPage({ onLogin, resolvedTheme = "dark" }) {
   const isDark = resolvedTheme === "dark"
-  const [mode, setMode] = useState("login")   // "login", "register", or "verify"
+  const [mode, setMode] = useState("login")   // "login", "register", "consent", or "verify"
   const [form, setForm] = useState({ email: "", password: "", name: "" })
   const [acceptLegal, setAcceptLegal] = useState(false)
+  const [pendingGoogleConsent, setPendingGoogleConsent] = useState(null)
+  const [avatarFailed, setAvatarFailed] = useState(false)
   const [verificationEmail, setVerificationEmail] = useState("")
   const [verifyCode, setVerifyCode] = useState("")
   const [info, setInfo] = useState("")
   const [resendCooldown, setResendCooldown] = useState(0)
   const [error, setError] = useState("")
-  const [loading, setLoading] = useState(false)
+  const [loading, setLoading] = useState(() => {
+    const params = new URLSearchParams(window.location.search)
+    return Boolean(params.get("verify_token") && params.get("email") && API)
+  })
 
   const handle = (e) => setForm({ ...form, [e.target.name]: e.target.value })
 
@@ -41,31 +40,39 @@ export default function AuthPage({ onLogin, resolvedTheme = "dark" }) {
     return 0
   }
 
-  const verifyWithToken = async (email, token) => {
-    if (!API) return
-    setLoading(true)
-    setError("")
-    try {
-      const res = await axios.post(`${API}/verify-email`, { email, token })
-      toast.success("🎉 Email verified successfully! Welcome aboard!")
-      onLogin(res.data.token, res.data.user)
-    } catch (err) {
-      setError(parseError(err, "Magic link is invalid or expired. Request a new email."))
-      setMode("verify")
-      setVerificationEmail(email)
-    }
-    setLoading(false)
-  }
-
   useEffect(() => {
     const params = new URLSearchParams(window.location.search)
     const token = params.get("verify_token")
     const email = params.get("email")
-    if (token && email) {
-      verifyWithToken(email, token)
-      window.history.replaceState({}, "", window.location.pathname)
+    if (!token || !email || !API) return
+
+    window.history.replaceState({}, "", window.location.pathname)
+    let cancelled = false
+
+    axios.post(`${API}/verify-email`, { email, token })
+      .then((res) => {
+        if (cancelled) return
+        toast.success("🎉 Email verified successfully! Welcome aboard!")
+        onLogin(res.data.token, res.data.user)
+      })
+      .catch((err) => {
+        if (cancelled) return
+        const detail = err?.response?.data?.detail
+        const msg = typeof detail === "string"
+          ? detail
+          : detail?.message || "Magic link is invalid or expired. Request a new email."
+        setError(msg)
+        setMode("verify")
+        setVerificationEmail(email)
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false)
+      })
+
+    return () => {
+      cancelled = true
     }
-  }, [])
+  }, [onLogin])
 
   useEffect(() => {
     if (resendCooldown <= 0) return
@@ -81,7 +88,7 @@ export default function AuthPage({ onLogin, resolvedTheme = "dark" }) {
     setInfo("")
 
     if (mode === "register" && !acceptLegal) {
-      setError("Please accept the Terms of Service and Privacy Policy to continue.")
+      setError("Please accept the Terms of Service, Privacy Policy, and AI Notice to continue.")
       setLoading(false)
       return
     }
@@ -145,8 +152,9 @@ export default function AuthPage({ onLogin, resolvedTheme = "dark" }) {
       toast.success("🎉 Email verified successfully! Welcome aboard!")
       onLogin(res.data.token, res.data.user)
     } catch (err) {
-      setError(parseError(err, "Verification failed. Check your code and try again."))
-      toast.error("Invalid code. Please try again.")
+      const msg = parseError(err, "Verification failed. Check your code and try again.")
+      setError(msg)
+      toast.error(msg)
     }
     setLoading(false)
   }
@@ -175,41 +183,96 @@ export default function AuthPage({ onLogin, resolvedTheme = "dark" }) {
   const handleGoogle = async (credentialResponse) => {
     setLoading(true)
     setError("")
-
-    if (mode === "register" && !acceptLegal) {
-      setError("Please accept the Terms of Service and Privacy Policy to continue.")
-      setLoading(false)
-      return
-    }
+    setInfo("")
 
     if (!API) {
       setError("API URL is not configured. Set VITE_API_URL in the frontend environment.")
       setLoading(false)
       return
     }
-    try {
-  // Send Google's ID token to our backend for verification
-    const res = await axios.post(`${API}/auth/google`, {
-      token: credentialResponse.credential,
-      accept_terms: mode === "register" ? true : false,
-      accept_privacy: mode === "register" ? true : false,
-    })
-    toast.success("👋 Welcome! Signed in with Google.")
-    onLogin(res.data.token, res.data.user)
-  } catch (err) {
-    const detail = err?.response?.data?.detail
-    if (typeof detail === "object" && detail?.code === "ACCOUNT_NOT_FOUND") {
-      setMode("register")
-      setInfo("No account found for this Google email. Accept the terms below, then click Sign up with Google to finish creating your account.")
-      toast.info("Please create an account first.")
-      setLoading(false)
-    } else {
+
+    if (!credentialResponse?.credential) {
       setError("Google sign-in failed. Try again.")
       toast.error("Google sign-in failed. Try again.")
       setLoading(false)
+      return
     }
+
+    try {
+      const hasPreConsent = mode === "register" && acceptLegal
+      // Send Google's ID token to our backend for verification
+      const res = await axios.post(`${API}/auth/google`, {
+        token: credentialResponse.credential,
+        accept_terms: hasPreConsent,
+        accept_privacy: hasPreConsent,
+      })
+
+      if (res.data?.needs_consent) {
+        setPendingGoogleConsent({
+          consentToken: res.data.consent_token,
+          user: res.data.user || {},
+        })
+        setAvatarFailed(false)
+        setAcceptLegal(false)
+        setMode("consent")
+        setLoading(false)
+        return
+      }
+
+      toast.success("👋 Welcome! Signed in with Google.")
+      onLogin(res.data.token, res.data.user)
+    } catch (err) {
+      const msg = parseError(err, "Google sign-in failed. Try again.")
+      setError(msg)
+      toast.error(msg)
+    }
+    setLoading(false)
   }
-}
+
+  const submitGoogleConsent = async () => {
+    setError("")
+    setInfo("")
+
+    if (!acceptLegal) {
+      setError("Please accept the Terms of Service, Privacy Policy, and AI Notice to continue.")
+      return
+    }
+
+    if (!pendingGoogleConsent?.consentToken) {
+      setMode("login")
+      setAcceptLegal(false)
+      setError("Your Google sign-in session expired. Please continue with Google again.")
+      return
+    }
+
+    if (!API) {
+      setError("API URL is not configured. Set VITE_API_URL in the frontend environment.")
+      return
+    }
+
+    setLoading(true)
+    try {
+      const res = await axios.post(`${API}/auth/google`, {
+        consent_token: pendingGoogleConsent.consentToken,
+        accept_terms: true,
+        accept_privacy: true,
+      })
+      toast.success("🎉 Welcome! Account created with Google.")
+      setPendingGoogleConsent(null)
+      setAcceptLegal(false)
+      onLogin(res.data.token, res.data.user)
+    } catch (err) {
+      const msg = parseError(err, "Could not complete Google sign-up. Please try again.")
+      if (err?.response?.status === 401) {
+        setPendingGoogleConsent(null)
+        setAcceptLegal(false)
+        setMode("login")
+      }
+      setError(msg)
+      toast.error(msg)
+    }
+    setLoading(false)
+  }
 
     // ── Theme tokens ──────────────────────────────────────────
     const inputCls = isDark
@@ -241,6 +304,39 @@ export default function AuthPage({ onLogin, resolvedTheme = "dark" }) {
     const googleWrapCls = isDark ? "flex w-full justify-center rounded-xl border border-white/12 bg-white/5 p-2 sm:p-3" : "flex w-full justify-center rounded-xl border border-slate-200 bg-slate-50 p-2 sm:p-3"
     const infoBoxCls = isDark ? "rounded-lg border border-cyan-500/20 bg-cyan-500/10 px-3 py-2 text-xs text-cyan-200" : "rounded-lg border border-cyan-200 bg-cyan-50 px-3 py-2 text-xs text-cyan-700"
     const errorBoxCls = isDark ? "rounded-lg border border-red-500/25 bg-red-500/12 px-3 py-2 text-xs text-red-200" : "rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700"
+    const consentUser = pendingGoogleConsent?.user
+    const consentInitial = (consentUser?.name?.[0] || consentUser?.email?.[0] || "G").toUpperCase()
+    const isAuthTabMode = mode === "login" || mode === "register"
+
+    const renderLegalConsentCheckbox = () => (
+      <motion.label
+        variants={staggerItem}
+        className={`${legalNote} flex cursor-pointer items-start gap-2.5 rounded-xl border px-3 py-2.5 ${isDark ? "border-white/10 bg-white/5" : "border-slate-200 bg-slate-50"}`}
+      >
+        <input
+          type="checkbox"
+          checked={acceptLegal}
+          onChange={(e) => {
+            setAcceptLegal(e.target.checked)
+            if (e.target.checked) setError("")
+          }}
+          className="mt-0.5"
+        />
+        <span>
+          I agree to the{" "}
+          <a href="/legal/terms-of-service.html" target="_blank" rel="noreferrer" className={footerLink}>
+            Terms of Service
+          </a>,{" "}
+          <a href="/legal/privacy-policy.html" target="_blank" rel="noreferrer" className={footerLink}>
+            Privacy Policy
+          </a>{" "}and{" "}
+          <a href="/legal/ai-transparency.html" target="_blank" rel="noreferrer" className={footerLink}>
+            AI Notice
+          </a>
+          .
+        </span>
+      </motion.label>
+    )
 
     const quickNotes = [
       "Hybrid retrieval combines vector search with BM25 for better relevance.",
@@ -257,7 +353,7 @@ export default function AuthPage({ onLogin, resolvedTheme = "dark" }) {
     ]
 
     return (
-      <div className="relative min-h-screen overflow-x-hidden px-3 py-4 sm:px-5 sm:py-6 lg:px-6 lg:py-0">
+      <div className="relative min-h-[100dvh] overflow-x-clip px-3 py-4 sm:px-5 sm:py-6 lg:px-6 lg:py-6">
         <div
           className={`pointer-events-none absolute inset-0 ${isDark
               ? "bg-[radial-gradient(circle_at_15%_18%,rgba(6,182,212,0.16),transparent_34%),radial-gradient(circle_at_86%_12%,rgba(59,130,246,0.14),transparent_36%),radial-gradient(circle_at_72%_84%,rgba(20,184,166,0.12),transparent_40%)]"
@@ -275,7 +371,7 @@ export default function AuthPage({ onLogin, resolvedTheme = "dark" }) {
           variants={staggerContainer}
           initial="initial"
           animate="animate"
-          className="relative mx-auto grid min-h-screen w-full max-w-6xl content-center items-stretch gap-4 md:gap-5 lg:grid-cols-[1.08fr_0.92fr]"
+          className="relative mx-auto grid min-h-[100dvh] w-full max-w-6xl content-center items-stretch gap-4 md:gap-5 lg:grid-cols-[1.08fr_0.92fr]"
         >
           <motion.aside
             variants={staggerItem}
@@ -345,59 +441,72 @@ export default function AuthPage({ onLogin, resolvedTheme = "dark" }) {
                       transition={{ duration: 0.2 }}
                       className={subtitleCls}
                     >
-                      {mode === "login" ? "Sign in to your account" : mode === "register" ? "Create a new account" : "Verify your email"}
+                      {mode === "login"
+                        ? "Sign in to your account"
+                        : mode === "register"
+                          ? "Create a new account"
+                          : mode === "consent"
+                            ? "Review and accept policies"
+                            : "Verify your email"}
                     </motion.p>
                   </AnimatePresence>
                 </div>
               </div>
 
-              {mode !== "verify" && (
-                <div className={`${modeTabsWrap} mb-4`}>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMode("login")
-                      setError("")
-                      setInfo("")
-                      setAcceptLegal(false)
-                    }}
-                    className={`${modeTabBase} ${mode === "login" ? modeTabActive : modeTabIdle}`}
-                  >
-                    Sign in
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMode("register")
-                      setError("")
-                      setInfo("")
-                    }}
-                    className={`${modeTabBase} ${mode === "register" ? modeTabActive : modeTabIdle}`}
-                  >
-                    Create account
-                  </button>
-                </div>
+              {isAuthTabMode && (
+                <>
+                  <div className={`${modeTabsWrap} mb-4`}>
+                    <button
+                      type="button"
+                      disabled={loading}
+                      onClick={() => {
+                        setMode("login")
+                        setError("")
+                        setInfo("")
+                        setPendingGoogleConsent(null)
+                        setAcceptLegal(false)
+                      }}
+                      className={`${modeTabBase} ${mode === "login" ? modeTabActive : modeTabIdle} disabled:opacity-60`}
+                    >
+                      Sign in
+                    </button>
+                    <button
+                      type="button"
+                      disabled={loading}
+                      onClick={() => {
+                        setMode("register")
+                        setError("")
+                        setInfo("")
+                        setPendingGoogleConsent(null)
+                        setAcceptLegal(false)
+                      }}
+                      className={`${modeTabBase} ${mode === "register" ? modeTabActive : modeTabIdle} disabled:opacity-60`}
+                    >
+                      Create account
+                    </button>
+                  </div>
+
+                  <div className={googleWrapCls}>
+                    <GoogleLogin
+                      onSuccess={handleGoogle}
+                      onError={() => setError("Google sign-in failed")}
+                      useOneTap={false}
+                      theme={isDark ? "filled_black" : "outline"}
+                      shape="pill"
+                      text="continue_with"
+                    />
+                  </div>
+
+                  <div className="my-4 flex items-center gap-2.5 sm:gap-3">
+                    <div className={dividerLine} />
+                    <span className={`${dividerText} shrink-0`}>or continue with email</span>
+                    <div className={dividerLine} />
+                  </div>
+                </>
               )}
 
-              <div className={googleWrapCls}>
-                <GoogleLogin
-                  onSuccess={handleGoogle}
-                  onError={() => setError("Google sign-in failed")}
-                  useOneTap={false}
-                  theme={isDark ? "filled_black" : "outline"}
-                  shape="pill"
-                  text={mode === "login" ? "signin_with" : "signup_with"}
-                />
-              </div>
-
-              <div className="my-4 flex items-center gap-2.5 sm:gap-3">
-                <div className={dividerLine} />
-                <span className={`${dividerText} shrink-0`}>or continue with email</span>
-                <div className={dividerLine} />
-              </div>
-
               <AnimatePresence mode="wait">
-                {mode !== "verify" ? (
+                {isAuthTabMode ? (
                   <motion.form
                     key="auth"
                     variants={staggerContainer}
@@ -409,20 +518,23 @@ export default function AuthPage({ onLogin, resolvedTheme = "dark" }) {
                   >
                     {mode === "register" && (
                       <motion.div variants={staggerItem}>
-                        <label className={fieldLabelCls}>Full name</label>
+                        <label htmlFor="auth-name" className={fieldLabelCls}>Full name</label>
                         <input
+                          id="auth-name"
                           name="name"
                           placeholder="Enter your name"
                           value={form.name}
                           onChange={handle}
+                          autoComplete="name"
                           className={inputCls}
                         />
                       </motion.div>
                     )}
 
                     <motion.div variants={staggerItem}>
-                      <label className={fieldLabelCls}>Email address</label>
+                      <label htmlFor="auth-email" className={fieldLabelCls}>Email address</label>
                       <input
+                        id="auth-email"
                         name="email"
                         type="email"
                         placeholder="you@gmail.com"
@@ -435,43 +547,33 @@ export default function AuthPage({ onLogin, resolvedTheme = "dark" }) {
                     </motion.div>
 
                     <motion.div variants={staggerItem}>
-                      <label className={fieldLabelCls}>Password</label>
+                      <label htmlFor="auth-password" className={fieldLabelCls}>Password</label>
                       <input
+                        id="auth-password"
                         name="password"
                         type="password"
                         placeholder="Enter your password"
                         value={form.password}
                         onChange={handle}
                         required
+                        autoComplete={mode === "login" ? "current-password" : "new-password"}
                         className={inputCls}
                       />
                     </motion.div>
 
-                    {mode === "register" && (
-                      <motion.label variants={staggerItem} className={`${legalNote} flex items-start gap-2.5 rounded-xl border px-3 py-2 ${isDark ? "border-white/10 bg-white/5" : "border-slate-200 bg-slate-50"}`}>
-                        <input
-                          type="checkbox"
-                          checked={acceptLegal}
-                          onChange={(e) => setAcceptLegal(e.target.checked)}
-                          className="mt-0.5"
-                        />
-                        <span>
-                          I agree to the{" "}
-                          <a href="/legal/terms-of-service.html" target="_blank" rel="noreferrer" className={footerLink}>
-                            Terms of Service
-                          </a>,{" "}
-                          <a href="/legal/privacy-policy.html" target="_blank" rel="noreferrer" className={footerLink}>
-                            Privacy Policy
-                          </a>{" "}and{" "}
-                          <a href="/legal/ai-transparency.html" target="_blank" rel="noreferrer" className={footerLink}>
-                            AI Notice
-                          </a>
-                          .
-                        </span>
-                      </motion.label>
-                    )}
+                    {mode === "register" && renderLegalConsentCheckbox()}
 
                     <AnimatePresence>
+                      {info && (
+                        <motion.p
+                          initial={{ opacity: 0, height: 0 }}
+                          animate={{ opacity: 1, height: "auto" }}
+                          exit={{ opacity: 0, height: 0 }}
+                          className={infoBoxCls}
+                        >
+                          {info}
+                        </motion.p>
+                      )}
                       {error && (
                         <motion.p
                           initial={{ opacity: 0, height: 0 }}
@@ -496,6 +598,74 @@ export default function AuthPage({ onLogin, resolvedTheme = "dark" }) {
                       {loading ? <ButtonLoader text="Please wait..." /> : mode === "login" ? "Sign in" : "Create account"}
                     </motion.button>
                   </motion.form>
+                ) : mode === "consent" ? (
+                  <motion.form
+                    key="consent"
+                    variants={staggerContainer}
+                    initial="initial"
+                    animate="animate"
+                    exit={{ opacity: 0, y: -6 }}
+                    onSubmit={(e) => { e.preventDefault(); submitGoogleConsent() }}
+                    className="flex flex-col gap-3.5"
+                  >
+                    <motion.div
+                      variants={staggerItem}
+                      className={`flex items-center gap-3 rounded-2xl border p-3 ${isDark ? "border-white/12 bg-white/5" : "border-slate-200 bg-slate-50"}`}
+                    >
+                      {consentUser?.picture && !avatarFailed ? (
+                        <img
+                          src={consentUser.picture}
+                          alt={consentUser.name || consentUser.email || "Google profile"}
+                          referrerPolicy="no-referrer"
+                          onError={() => setAvatarFailed(true)}
+                          className="h-10 w-10 shrink-0 rounded-full object-cover"
+                        />
+                      ) : (
+                        <div className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-sm font-semibold ${isDark ? "bg-cyan-400/20 text-cyan-200" : "bg-sky-100 text-sky-700"}`}>
+                          {consentInitial}
+                        </div>
+                      )}
+                      <div className="min-w-0">
+                        <p className={`truncate text-sm font-semibold ${isDark ? "text-slate-100" : "text-slate-900"}`}>
+                          {consentUser?.name || "Google Account"}
+                        </p>
+                        <p className={`truncate text-xs ${isDark ? "text-slate-400" : "text-slate-500"}`}>
+                          {consentUser?.email}
+                        </p>
+                      </div>
+                    </motion.div>
+
+                    <motion.p variants={staggerItem} className={verifyNote}>
+                      One last step before creating your DocMind AI account. Please accept our Terms, Privacy Policy, and AI Notice to continue.
+                    </motion.p>
+
+                    {renderLegalConsentCheckbox()}
+
+                    <AnimatePresence>
+                      {error && (
+                        <motion.p
+                          initial={{ opacity: 0, height: 0 }}
+                          animate={{ opacity: 1, height: "auto" }}
+                          exit={{ opacity: 0, height: 0 }}
+                          className={errorBoxCls}
+                        >
+                          {error}
+                        </motion.p>
+                      )}
+                    </AnimatePresence>
+
+                    <motion.button
+                      variants={staggerItem}
+                      type="submit"
+                      disabled={loading}
+                      whileHover={!loading ? { scale: 1.01, boxShadow: "0 10px 28px rgba(56,189,248,0.25)" } : {}}
+                      whileTap={!loading ? { scale: 0.98 } : {}}
+                      transition={ease.spring}
+                      className="mt-1 flex w-full items-center justify-center rounded-xl bg-linear-to-r from-sky-400 to-cyan-300 py-2.5 text-sm font-semibold text-slate-950 disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      {loading ? <ButtonLoader text="Creating account..." /> : "Accept & Continue"}
+                    </motion.button>
+                  </motion.form>
                 ) : (
                   <motion.form
                     key="verify"
@@ -511,11 +681,13 @@ export default function AuthPage({ onLogin, resolvedTheme = "dark" }) {
                     </motion.p>
 
                     <motion.div variants={staggerItem}>
-                      <label className={fieldLabelCls}>Verification code</label>
+                      <label htmlFor="auth-otp" className={fieldLabelCls}>Verification code</label>
                       <input
+                        id="auth-otp"
                         name="otp"
                         inputMode="numeric"
                         maxLength={6}
+                        autoComplete="one-time-code"
                         placeholder="Enter 6-digit code"
                         value={verifyCode}
                         onChange={(e) => setVerifyCode(e.target.value.replace(/\D/g, ""))}
@@ -554,9 +726,9 @@ export default function AuthPage({ onLogin, resolvedTheme = "dark" }) {
                       whileHover={!loading ? { scale: 1.01 } : {}}
                       whileTap={!loading ? { scale: 0.98 } : {}}
                       transition={ease.spring}
-                      className="w-full rounded-xl bg-linear-to-r from-sky-400 to-cyan-300 py-2.5 text-sm font-semibold text-slate-950 disabled:cursor-not-allowed disabled:opacity-40"
+                      className="flex w-full items-center justify-center rounded-xl bg-linear-to-r from-sky-400 to-cyan-300 py-2.5 text-sm font-semibold text-slate-950 disabled:cursor-not-allowed disabled:opacity-40"
                     >
-                      {loading ? "Please wait..." : "Verify and continue"}
+                      {loading ? <ButtonLoader text="Please wait..." /> : "Verify and continue"}
                     </motion.button>
 
                     <motion.button
@@ -576,27 +748,50 @@ export default function AuthPage({ onLogin, resolvedTheme = "dark" }) {
               </AnimatePresence>
 
               <p className={`${footerText} mt-4`}>
-                {mode !== "verify" ? (
+                {isAuthTabMode ? (
                   <>
                     {mode === "login" ? "Need an account? " : "Already have an account? "}
                     <button
+                      type="button"
+                      disabled={loading}
                       onClick={() => {
                         setMode(mode === "login" ? "register" : "login")
                         setError("")
                         setInfo("")
+                        setPendingGoogleConsent(null)
                         setAcceptLegal(false)
                       }}
-                      className={footerLink}
+                      className={`${footerLink} disabled:opacity-40`}
                     >
                       {mode === "login" ? "Create one" : "Sign in"}
+                    </button>
+                  </>
+                ) : mode === "consent" ? (
+                  <>
+                    Not your account?{" "}
+                    <button
+                      type="button"
+                      disabled={loading}
+                      onClick={() => {
+                        setMode("login")
+                        setPendingGoogleConsent(null)
+                        setAcceptLegal(false)
+                        setError("")
+                        setInfo("")
+                      }}
+                      className={`${footerLink} disabled:opacity-40`}
+                    >
+                      Use a different account
                     </button>
                   </>
                 ) : (
                   <>
                     Wrong email?{" "}
                     <button
+                      type="button"
+                      disabled={loading}
                       onClick={() => { setMode("login"); setVerifyCode(""); setError(""); setInfo("") }}
-                      className={footerLink}
+                      className={`${footerLink} disabled:opacity-40`}
                     >
                       Back to sign in
                     </button>

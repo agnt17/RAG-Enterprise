@@ -108,6 +108,8 @@ def client(db):
     """
     # Override the database dependency
     app.dependency_overrides[get_db] = override_get_db
+    if hasattr(app.state, "limiter") and hasattr(app.state.limiter, "_storage"):
+        app.state.limiter._storage.reset()
     
     # Create fresh tables for this test
     Base.metadata.drop_all(bind=engine)
@@ -118,6 +120,8 @@ def client(db):
     
     # Clean up override after test
     app.dependency_overrides.clear()
+    if hasattr(app.state, "limiter") and hasattr(app.state.limiter, "_storage"):
+        app.state.limiter._storage.reset()
 
 
 @pytest.fixture
@@ -137,7 +141,7 @@ def weak_passwords():
     """Collection of passwords that should fail validation."""
     return [
         ("short1!", "too short"),
-        ("noletter123!", "no letters"),
+        ("12345678!", "no letters"),
         ("NoNumbers!", "no numbers"),
         ("NoSpecial123", "no special chars"),
     ]

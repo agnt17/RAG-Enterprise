@@ -1,7 +1,6 @@
-#!/bin/bash
-cd backend
-pip install -r requirements.txt
-uvicorn main:app --host 0.0.0.0 --port $PORT
+#!/usr/bin/env bash
+set -euo pipefail
 
-# Locally running backend server: 
-# uvicorn main:app --host 0.0.0.0 --port 8000
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$SCRIPT_DIR"
+exec uvicorn main:app --host 0.0.0.0 --port "${PORT:-8000}" --proxy-headers

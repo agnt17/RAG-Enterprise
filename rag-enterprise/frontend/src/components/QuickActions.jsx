@@ -6,13 +6,15 @@ import { staggerContainer, staggerItem, ease } from "../lib/animations"
 
 const STORAGE_KEY = "quickactions_open"
 
-export default function QuickActions({ user, uploadedFile, loading, resolvedTheme, t, onSendQuery }) {
+export default function QuickActions({ user, uploadedFile, loading, resolvedTheme, t, onFillPrompt, onSendQuery }) {
   const [open, setOpen] = useState(() => {
     const saved = localStorage.getItem(STORAGE_KEY)
-    return saved === null ? true : saved === "true"
+    return saved === null ? window.innerWidth >= 1024 : saved === "true"
   })
 
-  if (!uploadedFile || uploadedFile.status === "pending" || loading) return null
+  if (!uploadedFile || uploadedFile.status === "pending") return null
+
+  const applyTemplate = onFillPrompt || onSendQuery
 
   const templatePack = getTemplatesForUser(user)
   const templates = templatePack.templates
@@ -51,8 +53,10 @@ export default function QuickActions({ user, uploadedFile, loading, resolvedThem
   return (
     <div className="max-w-4xl mx-auto mb-2 sm:mb-3">
       <motion.button
+        type="button"
+        aria-expanded={open}
         onClick={toggle}
-        className={`group w-full flex items-center justify-between gap-3 rounded-2xl border px-4 py-3 text-left transition-all duration-200 ${isDark ? "border-white/8 bg-white/4 hover:bg-white/6" : "border-slate-200 bg-white hover:bg-slate-50"}`}
+        className={`group w-full flex items-center justify-between gap-3 rounded-2xl border px-3.5 sm:px-4 py-2.5 sm:py-3 text-left transition-all duration-200 ${isDark ? "border-white/8 bg-white/4 hover:bg-white/6" : "border-slate-200 bg-white hover:bg-slate-50"}`}
         whileHover={{ y: -1 }}
         whileTap={{ scale: 0.995 }}
       >
@@ -90,7 +94,7 @@ export default function QuickActions({ user, uploadedFile, loading, resolvedThem
             transition={{ duration: 0.2, ease: [0.4, 0, 0.2, 1] }}
             className="overflow-hidden"
           >
-            <div className={`relative mt-3 overflow-hidden rounded-3xl border p-3 sm:p-4 ${isDark ? "border-white/8 bg-gradient-to-br from-white/6 via-white/4 to-transparent" : "border-slate-200 bg-gradient-to-br from-white via-white to-slate-50"}`}>
+            <div className={`relative mt-2.5 max-h-[34dvh] overflow-y-auto overscroll-contain rounded-3xl border p-3 sm:p-4 ${isDark ? "border-white/8 bg-gradient-to-br from-white/6 via-white/4 to-transparent" : "border-slate-200 bg-gradient-to-br from-white via-white to-slate-50"}`}>
               <div className={`pointer-events-none absolute inset-x-6 top-0 h-px ${isDark ? "bg-gradient-to-r from-transparent via-sky-300/30 to-transparent" : "bg-gradient-to-r from-transparent via-sky-400/30 to-transparent"}`} />
               <motion.div
                 variants={staggerContainer}
@@ -103,12 +107,14 @@ export default function QuickActions({ user, uploadedFile, loading, resolvedThem
                   return (
                     <motion.button
                       key={tpl.label}
+                      type="button"
+                      disabled={loading}
                       variants={staggerItem}
-                      whileHover={{ scale: 1.02, y: -2 }}
-                      whileTap={{ scale: 0.98 }}
+                      whileHover={!loading ? { scale: 1.02, y: -2 } : {}}
+                      whileTap={!loading ? { scale: 0.98 } : {}}
                       transition={ease.spring}
-                      onClick={() => onSendQuery(tpl.prompt)}
-                      className={`group relative overflow-hidden rounded-2xl border p-3 text-left transition-all duration-200 ${isDark ? "border-white/8 bg-[#111113]/80 hover:border-sky-400/30 hover:bg-[#151518]" : "border-slate-200 bg-white hover:border-[#0071e3]/20 hover:shadow-sm"}`}
+                      onClick={() => applyTemplate?.(tpl.prompt)}
+                      className={`group relative overflow-hidden rounded-2xl border p-3 text-left transition-all duration-200 disabled:opacity-50 ${isDark ? "border-white/8 bg-[#111113]/80 hover:border-sky-400/30 hover:bg-[#151518]" : "border-slate-200 bg-white hover:border-[#0071e3]/20 hover:shadow-sm"}`}
                     >
                       <div className={`absolute inset-0 opacity-0 transition-opacity duration-200 group-hover:opacity-100 ${isDark ? "bg-gradient-to-br from-sky-400/10 to-transparent" : "bg-gradient-to-br from-sky-50 to-transparent"}`} />
                       <div className="relative flex items-start gap-3">
@@ -122,7 +128,7 @@ export default function QuickActions({ user, uploadedFile, loading, resolvedThem
                               {tpl.category}
                             </span>
                           </div>
-                          <p className={`mt-1 min-h-[2.5rem] text-xs leading-5 ${t.subtext}`}>{tpl.summary}</p>
+                          <p className={`mt-1 sm:min-h-[2.5rem] text-xs leading-5 ${t.subtext}`}>{tpl.summary}</p>
                         </div>
                       </div>
                       <div className="relative mt-3 flex items-center justify-between gap-2">

@@ -29,7 +29,7 @@ export default function NotFoundPage({ resolvedTheme = "dark" }) {
   const isDark = resolvedTheme === "dark"
 
   return (
-    <div className={`min-h-screen flex flex-col items-center justify-center px-6`}>
+    <div className="min-h-[100dvh] flex flex-col items-center justify-center px-5 py-10">
       {/* DocMind Logo */}
       <div className="flex items-center gap-2 mb-8">
         <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-blue-500 to-purple-600 flex items-center justify-center">
@@ -43,35 +43,36 @@ export default function NotFoundPage({ resolvedTheme = "dark" }) {
 
       {/* 404 Illustration */}
       <div className="relative mb-6">
-        <div className={`text-[140px] font-bold leading-none select-none ${isDark ? "text-gray-800" : "text-slate-200"}`}>
+        <div className={`text-[96px] sm:text-[140px] font-bold leading-none select-none ${isDark ? "text-gray-800" : "text-slate-200"}`}>
           404
         </div>
         <div className="absolute inset-0 flex items-center justify-center">
-          <div className={`w-28 h-28 rounded-2xl ${isDark ? "bg-white/[0.06] border-white/[0.1]" : "bg-white/80 border-slate-200/50"} border backdrop-blur-md flex items-center justify-center rotate-12 shadow-lg`}>
+          <div className={`w-20 h-20 sm:w-28 sm:h-28 rounded-2xl ${isDark ? "bg-white/[0.06] border-white/[0.1]" : "bg-white/80 border-slate-200/50"} border backdrop-blur-md flex items-center justify-center rotate-12 shadow-lg`}>
             <div className={`${isDark ? "text-gray-600" : "text-slate-400"}`}>
               <IconDocument />
             </div>
-            <div className="absolute -top-2 -right-2 w-8 h-8 rounded-full bg-red-500 flex items-center justify-center">
-              <span className="text-white text-lg font-bold">?</span>
+            <div className="absolute -top-2 -right-2 w-7 h-7 sm:w-8 sm:h-8 rounded-full bg-red-500 flex items-center justify-center">
+              <span className="text-white text-base sm:text-lg font-bold">?</span>
             </div>
           </div>
         </div>
       </div>
 
       {/* Text */}
-      <h1 className={`text-2xl font-bold mb-2 ${isDark ? "text-white" : "text-slate-900"}`}>
+      <h1 className={`text-2xl font-bold mb-2 text-center ${isDark ? "text-white" : "text-slate-900"}`}>
         Document Not Found
       </h1>
-      <p className={`text-center max-w-md mb-8 ${isDark ? "text-gray-400" : "text-slate-600"}`}>
+      <p className={`text-center max-w-md mb-8 text-sm sm:text-base ${isDark ? "text-gray-400" : "text-slate-600"}`}>
         Looks like this page got lost in the documents! The page you're looking for 
         doesn't exist or may have been moved.
       </p>
 
       {/* Buttons */}
-      <div className="flex gap-4">
+      <div className="flex flex-col sm:flex-row gap-3 sm:gap-4 w-full sm:w-auto max-w-xs sm:max-w-none">
         <button
-          onClick={() => navigate(-1)}
-          className={`flex items-center gap-2 px-5 py-2.5 rounded-lg font-medium transition-colors cursor-pointer
+          type="button"
+          onClick={() => (window.history.length > 1 ? navigate(-1) : navigate("/"))}
+          className={`flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg font-medium transition-colors cursor-pointer
             ${isDark
               ? "bg-white/[0.08] hover:bg-white/[0.12] text-white/80 border border-white/[0.1]"
               : "bg-white/70 hover:bg-white/90 text-slate-700 border border-slate-200/60"
@@ -81,8 +82,9 @@ export default function NotFoundPage({ resolvedTheme = "dark" }) {
           Go Back
         </button>
         <button
+          type="button"
           onClick={() => navigate("/")}
-          className="flex items-center gap-2 px-5 py-2.5 rounded-lg font-medium bg-gradient-to-r from-blue-600 to-purple-600 hover:from-blue-700 hover:to-purple-700 text-white transition-all cursor-pointer shadow-lg shadow-blue-500/25"
+          className="flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg font-medium bg-gradient-to-r from-blue-600 to-purple-600 hover:from-blue-700 hover:to-purple-700 text-white transition-all cursor-pointer shadow-lg shadow-blue-500/25"
         >
           <IconHome />
           Back to DocMind
@@ -90,10 +92,11 @@ export default function NotFoundPage({ resolvedTheme = "dark" }) {
       </div>
 
       {/* Helpful suggestions */}
-      <div className={`mt-12 text-center ${isDark ? "text-gray-500" : "text-slate-500"}`}>
+      <div className={`mt-12 text-center ${isDark ? "text-gray-400" : "text-slate-500"}`}>
         <p className="text-sm mb-3">Here are some helpful links:</p>
-        <div className="flex gap-4 text-sm">
+        <div className="flex flex-wrap items-center justify-center gap-x-3 gap-y-2 text-sm">
           <button 
+            type="button"
             onClick={() => navigate("/")} 
             className={`hover:underline cursor-pointer ${isDark ? "text-blue-400" : "text-blue-600"}`}
           >
@@ -101,6 +104,7 @@ export default function NotFoundPage({ resolvedTheme = "dark" }) {
           </button>
           <span>•</span>
           <button 
+            type="button"
             onClick={() => navigate("/settings")} 
             className={`hover:underline cursor-pointer ${isDark ? "text-blue-400" : "text-blue-600"}`}
           >
@@ -108,6 +112,7 @@ export default function NotFoundPage({ resolvedTheme = "dark" }) {
           </button>
           <span>•</span>
           <button 
+            type="button"
             onClick={() => navigate("/help")} 
             className={`hover:underline cursor-pointer ${isDark ? "text-blue-400" : "text-blue-600"}`}
           >

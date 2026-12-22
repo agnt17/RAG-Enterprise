@@ -1,14 +1,8 @@
-import { useState, useEffect } from "react"
+import { useState } from "react"
 import { useNavigate, useSearchParams } from "react-router-dom"
-import axios from "axios"
-import { toast } from "./Toast"
+import axios, { API } from "./lib/api"
+import { toast } from "./lib/toast"
 import { ButtonLoader } from "./Loader"
-
-const API = (
-  import.meta.env.PROD
-    ? import.meta.env.VITE_API_URL
-    : (import.meta.env.VITE_API_URL || "http://127.0.0.1:8000")
-)?.replace(/\/$/, "")
 
 // Icons
 const IconCheck = () => (
@@ -120,8 +114,8 @@ const planFeatures = {
     { icon: IconMessage, title: "Unlimited Questions", desc: "Ask unlimited questions without monthly limits" },
     { icon: IconBulb, title: "Premium AI Models", desc: "Access to our most advanced AI models" },
     { icon: IconRocket, title: "24/7 Support", desc: "Round-the-clock priority support" },
-    { icon: IconStar, title: "Team Collaboration", desc: "Invite team members to collaborate" },
-    { icon: IconBuilding, title: "Custom Branding", desc: "Add your firm's branding to exports" }
+    { icon: IconStar, title: "Team Collaboration (Coming soon)", desc: "Invite team members to collaborate — coming soon" },
+    { icon: IconBuilding, title: "Custom Branding (Coming soon)", desc: "Add your firm's branding to exports — coming soon" }
   ]
 }
 
@@ -282,38 +276,19 @@ const promptingTips = {
   }
 }
 
-export default function PremiumWelcomePage({ resolvedTheme = "dark", user: initialUser }) {
+export default function PremiumWelcomePage({ resolvedTheme = "dark", user }) {
   const navigate = useNavigate()
   const [searchParams] = useSearchParams()
   const token = localStorage.getItem("token")
   const isDark = resolvedTheme === "dark"
 
-  const [user, setUser] = useState(initialUser)
   const [currentStep, setCurrentStep] = useState(0)
-  const [selectedProfession, setSelectedProfession] = useState(initialUser?.profession || null)
+  const [selectedProfession, setSelectedProfession] = useState(() => user?.profession || null)
   const [saving, setSaving] = useState(false)
 
   const plan = searchParams.get("plan") || user?.plan || "basic"
+  const normalizedPlan = plan === "enterprise" ? "pro" : plan
   const planName = plan.charAt(0).toUpperCase() + plan.slice(1)
-
-  // Fetch latest user data
-  useEffect(() => {
-    const fetchUser = async () => {
-      if (!token) return
-      try {
-        const res = await axios.get(`${API}/me`, {
-          headers: { Authorization: `Bearer ${token}` }
-        })
-        setUser(res.data)
-        if (res.data.profession) {
-          setSelectedProfession(res.data.profession)
-        }
-      } catch (err) {
-        console.error("Failed to fetch user:", err)
-      }
-    }
-    fetchUser()
-  }, [token])
 
   const totalSteps = 4 // Welcome, Features, Profession Selection, Prompting Tips
 
@@ -332,7 +307,7 @@ export default function PremiumWelcomePage({ resolvedTheme = "dark", user: initi
       )
       toast.success("Preferences saved!")
       setCurrentStep(3) // Move to tips step
-    } catch (err) {
+    } catch {
       toast.error("Failed to save preference")
     } finally {
       setSaving(false)
@@ -344,16 +319,15 @@ export default function PremiumWelcomePage({ resolvedTheme = "dark", user: initi
     navigate("/")
   }
 
-  const features = planFeatures[plan] || planFeatures.basic
-  const tips = promptingTips[selectedProfession || "other"]?.[plan] || promptingTips.other.basic
+  const features = planFeatures[normalizedPlan] || planFeatures.basic
+  const tips = promptingTips[selectedProfession || "other"]?.[normalizedPlan] || promptingTips.other.basic
 
   // Step components
   const renderWelcomeStep = () => (
     <div className="text-center py-8">
-      <div className={`w-20 h-20 rounded-full mx-auto mb-6 flex items-center justify-center
+      <div className={`w-20 h-20 rounded-full mx-auto mb-6 flex items-center justify-center text-white
         ${isDark ? "bg-gradient-to-br from-yellow-500 to-orange-500" : "bg-gradient-to-br from-yellow-400 to-orange-400"}`}>
         <IconStar />
-        <span className="text-white text-2xl">✨</span>
       </div>
       
       <h1 className={`text-3xl sm:text-4xl font-bold mb-4 ${isDark ? "text-white" : "text-slate-900"}`}>
@@ -524,14 +498,14 @@ export default function PremiumWelcomePage({ resolvedTheme = "dark", user: initi
                 ${isDark ? "bg-purple-900/50 text-purple-400" : "bg-purple-100 text-purple-600"}`}>
                 {index + 1}
               </div>
-              <div className="flex-1">
+              <div className="flex-1 min-w-0">
                 <h3 className={`font-semibold mb-2 ${isDark ? "text-white" : "text-slate-900"}`}>
                   {tip.title}
                 </h3>
                 <p className={`text-sm mb-3 ${isDark ? "text-gray-400" : "text-slate-600"}`}>
                   {tip.desc}
                 </p>
-                <div className={`p-3 rounded-lg text-sm font-mono
+                <div className={`p-3 rounded-lg text-sm font-mono break-words overflow-x-auto
                   ${isDark ? "bg-gray-800 text-green-400" : "bg-slate-100 text-green-700"}`}>
                   💡 {tip.example}
                 </div>
@@ -551,7 +525,7 @@ export default function PremiumWelcomePage({ resolvedTheme = "dark", user: initi
   ]
 
   return (
-    <div className="min-h-screen">
+    <div className="min-h-[100dvh]">
       {/* Progress bar */}
       <div className={`sticky top-0 z-10 border-b ${isDark ? "bg-gray-900 border-gray-800" : "bg-white border-slate-200"}`}>
         <div className="max-w-4xl mx-auto px-4 sm:px-6 py-4">

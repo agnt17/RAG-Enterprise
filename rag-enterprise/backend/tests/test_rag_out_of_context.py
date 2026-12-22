@@ -257,3 +257,39 @@ def test_hinglish_question_can_return_hindi_answer(monkeypatch):
 
     assert "यह दस्तावेज" in result["answer"]
     assert result["sources"]
+
+
+def test_bm25_retriever_filters_chunks_by_user_id():
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from database import Base, DocumentChunk
+
+    engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False})
+    Base.metadata.create_all(bind=engine)
+    SessionLocal = sessionmaker(bind=engine)
+    db = SessionLocal()
+
+    db.add(DocumentChunk(
+        document_id="shared-doc",
+        user_id="user-a",
+        content="Authorized alpha clause details",
+        chunk_index=0,
+        page_num=1,
+        source="user-a.pdf",
+    ))
+    db.add(DocumentChunk(
+        document_id="shared-doc",
+        user_id="user-b",
+        content="Confidential unauthorized secret beta",
+        chunk_index=1,
+        page_num=2,
+        source="user-b.pdf",
+    ))
+    db.commit()
+
+    retriever = rag._build_bm25_retriever(db, "shared-doc", k=5, user_id="user-a")
+    assert retriever is not None
+    docs = retriever.invoke("secret beta clause")
+    assert all("user-b" not in (d.metadata.get("source") or "") for d in docs)
+    assert any("Authorized alpha" in d.page_content for d in docs)
+    db.close()

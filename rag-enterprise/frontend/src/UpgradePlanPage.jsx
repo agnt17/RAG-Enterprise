@@ -1,14 +1,39 @@
 import { useState, useEffect } from "react"
 import { useNavigate } from "react-router-dom"
-import axios from "axios"
-import { toast } from "./Toast"
+import axios, { API } from "./lib/api"
+import { toast } from "./lib/toast"
 import { ButtonLoader } from "./Loader"
 
-const API = (
-  import.meta.env.PROD
-    ? import.meta.env.VITE_API_URL
-    : (import.meta.env.VITE_API_URL || "http://127.0.0.1:8000")
-)?.replace(/\/$/, "")
+let razorpayScriptPromise = null
+
+function loadRazorpayScript() {
+  if (typeof window !== "undefined" && window.Razorpay) {
+    return Promise.resolve(true)
+  }
+  if (!razorpayScriptPromise) {
+    razorpayScriptPromise = new Promise((resolve) => {
+      const existing = document.querySelector('script[src="https://checkout.razorpay.com/v1/checkout.js"]')
+      if (existing) {
+        existing.addEventListener("load", () => resolve(Boolean(window.Razorpay)))
+        existing.addEventListener("error", () => {
+          razorpayScriptPromise = null
+          resolve(false)
+        })
+        return
+      }
+      const script = document.createElement("script")
+      script.src = "https://checkout.razorpay.com/v1/checkout.js"
+      script.async = true
+      script.onload = () => resolve(Boolean(window.Razorpay))
+      script.onerror = () => {
+        razorpayScriptPromise = null
+        resolve(false)
+      }
+      document.body.appendChild(script)
+    })
+  }
+  return razorpayScriptPromise
+}
 
 const IconArrowLeft = () => (
   <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -18,7 +43,7 @@ const IconArrowLeft = () => (
 )
 
 const IconCheck = () => (
-  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
     <polyline points="20 6 9 17 4 12" />
   </svg>
 )
@@ -81,7 +106,7 @@ function PricingCard({ plan, isDark, isPopular, isSelected, onSelect, currentPla
       "Advanced AI model",
       "1,000 questions/month",
       "Priority email support",
-      "Chat history export"
+      "Chat history export (Coming soon)"
     ],
     pro: [
       "Unlimited documents",
@@ -89,9 +114,9 @@ function PricingCard({ plan, isDark, isPopular, isSelected, onSelect, currentPla
       "Premium AI models",
       "Unlimited questions",
       "24/7 support",
-      "Chat history export",
-      "Team collaboration",
-      "Custom branding"
+      "Chat history export (Coming soon)",
+      "Team collaboration (Coming soon)",
+      "Custom branding (Coming soon)"
     ],
     enterprise: [
       "Everything in Pro",
@@ -149,9 +174,18 @@ function PricingCard({ plan, isDark, isPopular, isSelected, onSelect, currentPla
   }
 
   return (
-    <div 
+    <div
+      role="button"
+      tabIndex={isDisabled || isCurrentPlan ? -1 : 0}
+      aria-disabled={isDisabled || isCurrentPlan}
       onClick={handleClick}
-      className={`rounded-2xl border p-6 sm:p-8 relative transition-all ${
+      onKeyDown={(e) => {
+        if ((e.key === "Enter" || e.key === " ") && !isDisabled && !isCurrentPlan) {
+          e.preventDefault()
+          handleClick()
+        }
+      }}
+      className={`rounded-2xl border p-6 sm:p-8 relative transition-all outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
         isDisabled
           ? isDark
             ? "border-white/[0.06] bg-white/[0.03] opacity-60 cursor-not-allowed"
@@ -168,21 +202,19 @@ function PricingCard({ plan, isDark, isPopular, isSelected, onSelect, currentPla
                 ? "border-white/[0.08] bg-white/[0.04] hover:border-white/[0.14] hover:bg-white/[0.07] backdrop-blur-xl cursor-pointer"
                 : "border-slate-200/50 bg-white/70 hover:border-slate-300/70 hover:bg-white/85 backdrop-blur-xl cursor-pointer"
       }`}>
-      {isPopular && !isDisabled && (
-        <div className="absolute -top-4 left-1/2 -translate-x-1/2">
-          <div className={`px-4 py-1.5 rounded-full flex items-center gap-1.5
-            ${isDark ? "bg-blue-600" : "bg-blue-600"} text-white text-xs font-bold shadow-lg`}>
-            <IconStar />
-            <span>BEST VALUE</span>
-          </div>
-        </div>
-      )}
-      
-      {billingCycle === "yearly" && yearlySavings > 0 && !isDisabled && (
-        <div className="absolute -top-4 right-4">
-          <div className="px-3 py-1 rounded-full bg-green-500 text-white text-xs font-bold shadow-lg">
-            Save {yearlySavings}%
-          </div>
+      {((isPopular && !isDisabled) || (billingCycle === "yearly" && yearlySavings > 0 && !isDisabled)) && (
+        <div className="absolute -top-3.5 inset-x-3 flex items-center justify-center gap-2 flex-wrap pointer-events-none">
+          {isPopular && !isDisabled && (
+            <div className="px-3.5 py-1 rounded-full flex items-center gap-1.5 bg-blue-600 text-white text-xs font-bold shadow-lg">
+              <IconStar />
+              <span>BEST VALUE</span>
+            </div>
+          )}
+          {billingCycle === "yearly" && yearlySavings > 0 && !isDisabled && (
+            <div className="px-3 py-1 rounded-full bg-green-500 text-white text-xs font-bold shadow-lg">
+              Save {yearlySavings}%
+            </div>
+          )}
         </div>
       )}
 
@@ -283,6 +315,25 @@ function PricingCard({ plan, isDark, isPopular, isSelected, onSelect, currentPla
 
 // Price Breakdown Modal Component
 function PriceBreakdownModal({ isOpen, onClose, breakdown, selectedPlan, billingCycle, isDark, onConfirm, processing, user, couponDiscount }) {
+  const [showCreditInfo, setShowCreditInfo] = useState(false)
+
+  const handleClose = () => {
+    setShowCreditInfo(false)
+    onClose()
+  }
+
+  useEffect(() => {
+    if (!isOpen) return
+    const onKeyDown = (e) => {
+      if (e.key === "Escape" && !processing) {
+        setShowCreditInfo(false)
+        onClose()
+      }
+    }
+    window.addEventListener("keydown", onKeyDown)
+    return () => window.removeEventListener("keydown", onKeyDown)
+  }, [isOpen, processing, onClose])
+
   if (!isOpen || !breakdown) return null
 
   const formatPrice = (amount) => `₹${amount.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
@@ -303,8 +354,9 @@ function PriceBreakdownModal({ isOpen, onClose, breakdown, selectedPlan, billing
     }
   }
   const adjustedSubtotal = Math.max(0, breakdown.subtotal - couponAmount)
-  const adjustedGst = adjustedSubtotal * (breakdown.gst_rate / 100)
-  const adjustedTotal = adjustedSubtotal + adjustedGst
+  const adjustedGst = Math.round(adjustedSubtotal * (breakdown.gst_rate / 100) * 100) / 100
+  const rawAdjustedTotal = Math.round((adjustedSubtotal + adjustedGst) * 100) / 100
+  const adjustedTotal = rawAdjustedTotal > 0 && rawAdjustedTotal < 1 ? 1 : rawAdjustedTotal
   
   // Determine if this is an upgrade, switch, or billing change
   const currentLevel = PLAN_LEVELS[user?.plan || "free"]
@@ -316,22 +368,29 @@ function PriceBreakdownModal({ isOpen, onClose, breakdown, selectedPlan, billing
   const fromLabel = isLowerTier ? "Switching from" : isSamePlan ? "Current plan" : "Upgrading from"
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="breakdown-modal-title"
+      className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4"
+    >
       {/* Backdrop */}
-      <div className="absolute inset-0 bg-black/60 backdrop-blur-sm" onClick={onClose} />
+      <div className="absolute inset-0 bg-black/60 backdrop-blur-sm" onClick={() => !processing && handleClose()} />
       
       {/* Modal */}
-      <div className={`relative w-full max-w-md rounded-2xl shadow-2xl overflow-hidden ${
+      <div className={`relative w-full max-w-md max-h-[90dvh] flex flex-col rounded-2xl shadow-2xl overflow-hidden ${
         isDark ? "bg-black/80 backdrop-blur-2xl border border-white/[0.1]" : "bg-white/90 backdrop-blur-2xl border border-white/90"
       }`}>
         {/* Header */}
-        <div className={`px-4 sm:px-6 py-4 border-b ${isDark ? "border-white/[0.08]" : "border-slate-200/60"}`}>
+        <div className={`shrink-0 px-4 sm:px-6 py-4 border-b ${isDark ? "border-white/[0.08]" : "border-slate-200/60"}`}>
           <div className="flex items-center justify-between">
-            <h2 className={`text-xl font-bold ${isDark ? "text-white" : "text-slate-900"}`}>
+            <h2 id="breakdown-modal-title" className={`text-xl font-bold ${isDark ? "text-white" : "text-slate-900"}`}>
               Payment Summary
             </h2>
-            <button 
-              onClick={onClose}
+            <button
+              type="button"
+              aria-label="Close payment summary"
+              onClick={() => !processing && handleClose()}
               className={`w-8 h-8 rounded-lg flex items-center justify-center transition-colors cursor-pointer
                 ${isDark ? "hover:bg-white/[0.08] text-[#86868b]" : "hover:bg-white/60 text-slate-500"}`}
             >
@@ -341,7 +400,7 @@ function PriceBreakdownModal({ isOpen, onClose, breakdown, selectedPlan, billing
         </div>
         
         {/* Content */}
-        <div className="px-4 sm:px-6 py-5">
+        <div className="flex-1 min-h-0 overflow-y-auto px-4 sm:px-6 py-5">
           {/* Plan Change Summary */}
           <div className={`rounded-xl p-4 mb-5 ${isDark ? "bg-white/[0.04]" : "bg-white/50"}`}>
             <div className="flex items-center justify-between mb-2">
@@ -401,21 +460,29 @@ function PriceBreakdownModal({ isOpen, onClose, breakdown, selectedPlan, billing
             
             {/* Credit (if applicable) */}
             {hasCredit && (
-              <div className="flex items-start justify-between">
-                <div className="flex items-start gap-2">
-                  <span className="text-green-500">Credit from current plan</span>
-                  <div className="group relative">
-                    <IconInfo />
-                    <div className={`absolute left-0 bottom-full mb-2 w-48 p-2 rounded-lg text-xs opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none z-10 ${
-                      isDark ? "bg-white/[0.12] text-[#f5f5f7]" : "bg-slate-800 text-white"
-                    }`}>
-                      {breakdown.days_remaining} days remaining ({breakdown.credit_percentage}% of your {currentPlanName} plan)
-                    </div>
+              <div>
+                <div className="flex items-start justify-between">
+                  <div className="flex items-center gap-2">
+                    <span className="text-green-500">Credit from current plan</span>
+                    <button
+                      type="button"
+                      aria-label="Proration credit details"
+                      aria-expanded={showCreditInfo}
+                      onClick={() => setShowCreditInfo(v => !v)}
+                      className={`p-0.5 rounded transition-colors cursor-pointer ${isDark ? "text-gray-400 hover:text-white" : "text-slate-500 hover:text-slate-800"}`}
+                    >
+                      <IconInfo />
+                    </button>
                   </div>
+                  <span className="font-medium text-green-500">
+                    -{formatPrice(breakdown.credit)}
+                  </span>
                 </div>
-                <span className="font-medium text-green-500">
-                  -{formatPrice(breakdown.credit)}
-                </span>
+                {showCreditInfo && (
+                  <p className={`mt-1.5 text-xs rounded-lg p-2 ${isDark ? "bg-white/[0.08] text-slate-200" : "bg-slate-100 text-slate-700"}`}>
+                    {breakdown.days_remaining} days remaining ({breakdown.credit_percentage}% of your {currentPlanName} plan)
+                  </p>
+                )}
               </div>
             )}
             
@@ -510,10 +577,11 @@ function PriceBreakdownModal({ isOpen, onClose, breakdown, selectedPlan, billing
         </div>
         
         {/* Footer */}
-        <div className={`px-4 sm:px-6 py-4 border-t ${isDark ? "border-white/[0.08] bg-white/[0.04]" : "border-slate-100/80 bg-white/40"}`}>
+        <div className={`shrink-0 px-4 sm:px-6 py-4 border-t ${isDark ? "border-white/[0.08] bg-white/[0.04]" : "border-slate-100/80 bg-white/40"}`}>
           <div className="flex flex-col sm:flex-row gap-3">
             <button
-              onClick={onClose}
+              type="button"
+              onClick={handleClose}
               className={`flex-1 py-3 rounded-xl font-medium transition-colors cursor-pointer
                 ${isDark 
                   ? "bg-white/[0.1] hover:bg-white/[0.15] text-[#f5f5f7]"
@@ -570,7 +638,7 @@ export default function UpgradePlanPage({ resolvedTheme = "dark", user }) {
           headers: { Authorization: `Bearer ${token}` }
         })
         setUsageStats(res.data)
-      } catch (err) {
+      } catch {
         // Silently fail - usage stats are optional
       }
     }
@@ -632,7 +700,7 @@ export default function UpgradePlanPage({ resolvedTheme = "dark", user }) {
   // - Basic Yearly user: Can see Pro Monthly ✓, Pro Yearly ✓
   // - Basic Monthly user: Can see Basic Yearly ✓, Pro Monthly ✓, Pro Yearly ✓
   
-  const isPlanDisabled = (plan) => {
+  const isPlanDisabled = (plan, cycle = billingCycle) => {
     if (plan === "free") {
       // Free is always disabled if user has any paid plan
       return currentPlanLevel > 0
@@ -656,11 +724,11 @@ export default function UpgradePlanPage({ resolvedTheme = "dark", user }) {
     // Same tier
     if (isSameTier) {
       // Same plan + same cycle = no change, disabled
-      if (billingCycle === currentBillingCycle) {
+      if (cycle === currentBillingCycle) {
         return true
       }
       // Monthly → Yearly: allowed (billing upgrade, guaranteed revenue)
-      if (currentBillingCycle === "monthly" && billingCycle === "yearly") {
+      if (currentBillingCycle === "monthly" && cycle === "yearly") {
         return false
       }
       // Yearly → Monthly: disabled (downgrade, makes no business sense)
@@ -677,7 +745,7 @@ export default function UpgradePlanPage({ resolvedTheme = "dark", user }) {
       
       // User is on MONTHLY billing
       // Allow YEARLY of lower tier (yearly commitment is valuable for business)
-      if (billingCycle === "yearly") {
+      if (cycle === "yearly") {
         return false
       }
       
@@ -686,6 +754,14 @@ export default function UpgradePlanPage({ resolvedTheme = "dark", user }) {
     }
     
     return false
+  }
+
+  const handleCycleChange = (nextCycle) => {
+    setBillingCycle(nextCycle)
+    if (selectedPlan && isPlanDisabled(selectedPlan, nextCycle)) {
+      setSelectedPlan(null)
+    }
+    setBreakdown(null)
   }
 
   const handleSelectPlan = (plan) => {
@@ -741,7 +817,11 @@ export default function UpgradePlanPage({ resolvedTheme = "dark", user }) {
     }
 
     if (selectedPlan === "enterprise") {
-      window.location.href = `mailto:adityagupta20042003@gmail.com?subject=Enterprise Plan Inquiry&body=Hi DocMind Team,%0D%0A%0D%0AI'm interested in the Enterprise plan.%0D%0A%0D%0AName: ${user?.name || ""}%0D%0AEmail: ${user?.email || ""}%0D%0A%0D%0APlease contact me to discuss further.`
+      const subject = encodeURIComponent("Enterprise Plan Inquiry")
+      const body = encodeURIComponent(
+        `Hi DocMind Team,\n\nI'm interested in the Enterprise plan.\n\nName: ${user?.name || ""}\nEmail: ${user?.email || ""}\n\nPlease contact me to discuss further.`
+      )
+      window.location.href = `mailto:adityagupta20042003@gmail.com?subject=${subject}&body=${body}`
       return
     }
 
@@ -769,6 +849,13 @@ export default function UpgradePlanPage({ resolvedTheme = "dark", user }) {
 
       if (!checkoutKey) {
         toast.error("Payment key is missing. Please contact support.")
+        setProcessing(false)
+        return
+      }
+
+      const sdkLoaded = await loadRazorpayScript()
+      if (!sdkLoaded || !window.Razorpay) {
+        toast.error("Could not load Razorpay checkout. Check your connection and try again.")
         setProcessing(false)
         return
       }
@@ -831,6 +918,10 @@ export default function UpgradePlanPage({ resolvedTheme = "dark", user }) {
       }
 
       const rzp = new window.Razorpay(options)
+      rzp.on("payment.failed", (resp) => {
+        setProcessing(false)
+        toast.error(resp?.error?.description || "Payment failed. Please try again.")
+      })
       rzp.open()
     } catch (err) {
       toast.error(err.response?.data?.detail || "Failed to initiate payment")
@@ -846,11 +937,13 @@ export default function UpgradePlanPage({ resolvedTheme = "dark", user }) {
   }
 
   return (
-    <div className="min-h-screen">
+    <div className="min-h-[100dvh]">
       {/* Header */}
       <div className={`sticky top-0 z-10 border-b ${isDark ? "bg-black/20 backdrop-blur-xl border-white/[0.08]" : "bg-white/70 backdrop-blur-xl border-slate-200/50"}`}>
         <div className="max-w-7xl mx-auto px-4 sm:px-6 py-4 flex items-center gap-3 sm:gap-4">
           <button
+            type="button"
+            aria-label="Back to DocMind"
             onClick={() => navigate("/")}
             className={`w-9 h-9 rounded-lg flex items-center justify-center transition-colors cursor-pointer
               ${isDark ? "hover:bg-white/[0.08] text-[#86868b]" : "hover:bg-white/60 text-slate-600"}`}
@@ -901,7 +994,8 @@ export default function UpgradePlanPage({ resolvedTheme = "dark", user }) {
         <div className="flex justify-center mb-10">
           <div className={`flex w-full max-w-sm sm:w-auto sm:inline-flex flex-col sm:flex-row items-stretch sm:items-center gap-1 sm:gap-0 p-1 rounded-xl ${isDark ? "bg-white/[0.08]" : "bg-slate-200/80"}`}>
             <button
-              onClick={() => setBillingCycle("monthly")}
+              type="button"
+              onClick={() => handleCycleChange("monthly")}
               className={`px-4 sm:px-6 py-2.5 rounded-lg text-sm font-medium transition-all cursor-pointer ${
                 billingCycle === "monthly"
                   ? isDark
@@ -915,7 +1009,8 @@ export default function UpgradePlanPage({ resolvedTheme = "dark", user }) {
               Monthly
             </button>
             <button
-              onClick={() => setBillingCycle("yearly")}
+              type="button"
+              onClick={() => handleCycleChange("yearly")}
               className={`px-4 sm:px-6 py-2.5 rounded-lg text-sm font-medium transition-all cursor-pointer flex items-center justify-center gap-2 ${
                 billingCycle === "yearly"
                   ? isDark
@@ -989,7 +1084,7 @@ export default function UpgradePlanPage({ resolvedTheme = "dark", user }) {
         </div>
 
         {/* Usage Stats - Motivation to Upgrade */}
-        {usageStats && currentPlan !== "pro" && (
+        {usageStats && currentPlan !== "pro" && currentPlan !== "enterprise" && (
           <div className={`rounded-xl p-6 mb-8 ${isDark ? "bg-yellow-900/20 border border-yellow-700/30" : "bg-yellow-50 border border-yellow-200"}`}>
             <h3 className={`font-semibold mb-3 flex items-center gap-2 ${isDark ? "text-yellow-300" : "text-yellow-800"}`}>
               <IconInfo />
@@ -999,10 +1094,10 @@ export default function UpgradePlanPage({ resolvedTheme = "dark", user }) {
               {usageStats.documents && (
                 <div>
                   <div className={`text-2xl font-bold ${isDark ? "text-white" : "text-slate-900"}`}>
-                    {usageStats.documents.used}/{usageStats.documents.limit === -1 ? "∞" : usageStats.documents.limit}
+                    {usageStats.documents.used}/{(usageStats.documents.limit === -1 || usageStats.documents.limit === "Unlimited") ? "∞" : usageStats.documents.limit}
                   </div>
                   <div className={`text-sm ${isDark ? "text-gray-400" : "text-slate-600"}`}>Documents</div>
-                  {usageStats.documents.limit !== -1 && usageStats.documents.used >= usageStats.documents.limit * 0.8 && (
+                  {typeof usageStats.documents.limit === "number" && usageStats.documents.limit > 0 && usageStats.documents.used >= usageStats.documents.limit * 0.8 && (
                     <div className="text-xs text-orange-500 mt-1">Running low!</div>
                   )}
                 </div>
@@ -1010,7 +1105,7 @@ export default function UpgradePlanPage({ resolvedTheme = "dark", user }) {
               {usageStats.questions && (
                 <div>
                   <div className={`text-2xl font-bold ${isDark ? "text-white" : "text-slate-900"}`}>
-                    {usageStats.questions.used}/{usageStats.questions.limit === -1 ? "∞" : usageStats.questions.limit}
+                    {usageStats.questions.used}/{(usageStats.questions.limit === -1 || usageStats.questions.limit === "Unlimited") ? "∞" : usageStats.questions.limit}
                   </div>
                   <div className={`text-sm ${isDark ? "text-gray-400" : "text-slate-600"}`}>Questions this month</div>
                 </div>
@@ -1035,10 +1130,18 @@ export default function UpgradePlanPage({ resolvedTheme = "dark", user }) {
               Have a coupon code?
             </h3>
             <div className="flex flex-col sm:flex-row gap-3">
+              <label htmlFor="coupon-code-input" className="sr-only">Coupon code</label>
               <input
+                id="coupon-code-input"
                 type="text"
                 value={couponCode}
                 onChange={(e) => setCouponCode(e.target.value.toUpperCase())}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && couponCode.trim() && !validatingCoupon) {
+                    e.preventDefault()
+                    validateCoupon()
+                  }
+                }}
                 placeholder="Enter coupon code"
                 className={`flex-1 px-4 py-2.5 rounded-lg border transition-colors
                   ${isDark
@@ -1047,16 +1150,28 @@ export default function UpgradePlanPage({ resolvedTheme = "dark", user }) {
                   } focus:outline-none focus:ring-2 focus:ring-blue-500/20`}
               />
               <button
+                type="button"
                 onClick={validateCoupon}
                 disabled={!couponCode.trim() || validatingCoupon}
-                className={`px-6 py-2.5 rounded-lg font-medium transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed
-                  ${isDark 
-                    ? "bg-blue-600 hover:bg-blue-700 text-white" 
-                    : "bg-blue-600 hover:bg-blue-700 text-white"
-                  }`}
+                className="px-6 py-2.5 rounded-lg font-medium transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed bg-blue-600 hover:bg-blue-700 text-white"
               >
                 {validatingCoupon ? "..." : "Apply"}
               </button>
+              {(couponDiscount || couponCode) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCouponCode("")
+                    setCouponDiscount(null)
+                    setCouponError(null)
+                  }}
+                  className={`px-4 py-2.5 rounded-lg font-medium transition-colors cursor-pointer ${
+                    isDark ? "bg-white/[0.08] hover:bg-white/[0.12] text-slate-300" : "bg-slate-100 hover:bg-slate-200 text-slate-700"
+                  }`}
+                >
+                  Clear
+                </button>
+              )}
             </div>
             {couponDiscount && (
               <div className={`mt-3 flex items-center gap-2 text-green-500`}>
@@ -1079,15 +1194,12 @@ export default function UpgradePlanPage({ resolvedTheme = "dark", user }) {
 
         {/* Upgrade Button */}
         {selectedPlan && isValidSelection() && (
-          <div className="flex justify-center mb-8">
+          <div className="sticky bottom-3 z-20 sm:static flex justify-center mb-8" style={{ paddingBottom: "env(safe-area-inset-bottom)" }}>
             <button
+              type="button"
               onClick={handleUpgradeClick}
               disabled={processing || fetchingBreakdown}
-              className={`w-full sm:w-auto px-6 sm:px-12 py-4 rounded-xl font-bold text-base sm:text-lg transition-all shadow-lg cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed
-                ${isDark
-                  ? "bg-gradient-to-r from-blue-600 to-purple-600 hover:from-blue-700 hover:to-purple-700 text-white shadow-blue-500/25" 
-                  : "bg-gradient-to-r from-blue-600 to-purple-600 hover:from-blue-700 hover:to-purple-700 text-white shadow-blue-500/25"
-                }`}
+              className="w-full sm:w-auto px-6 sm:px-12 py-4 rounded-xl font-bold text-base sm:text-lg transition-all shadow-lg cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed bg-gradient-to-r from-blue-600 to-purple-600 hover:from-blue-700 hover:to-purple-700 text-white shadow-blue-500/25"
             >
               {fetchingBreakdown ? (
                 <ButtonLoader text="Calculating..." />
@@ -1129,29 +1241,30 @@ export default function UpgradePlanPage({ resolvedTheme = "dark", user }) {
             Compare All Features
           </h2>
           <div className="overflow-x-auto">
-            <table className="w-full">
+            <table className="w-full min-w-[540px]">
               <thead>
                 <tr className={`border-b ${isDark ? "border-white/[0.08]" : "border-slate-200/60"}`}>
-                  <th className={`text-left py-3 px-4 font-semibold ${isDark ? "text-gray-300" : "text-slate-700"}`}>Feature</th>
+                  <th className={`sticky left-0 z-10 text-left py-3 px-4 font-semibold ${isDark ? "bg-[#0f172a]/95 text-gray-300" : "bg-white/95 text-slate-700"}`}>Feature</th>
                   <th className={`text-center py-3 px-4 font-semibold ${isDark ? "text-gray-300" : "text-slate-700"}`}>Free</th>
                   <th className={`text-center py-3 px-4 font-semibold ${isDark ? "text-blue-400" : "text-blue-600"}`}>Basic</th>
                   <th className={`text-center py-3 px-4 font-semibold ${isDark ? "text-purple-400" : "text-purple-600"}`}>Pro</th>
+                  <th className={`text-center py-3 px-4 font-semibold ${isDark ? "text-amber-400" : "text-amber-600"}`}>Enterprise</th>
                 </tr>
               </thead>
               <tbody className={`text-sm ${isDark ? "text-gray-300" : "text-slate-600"}`}>
                 {[
-                  { feature: "Documents", free: "5", basic: "50", pro: "Unlimited" },
-                  { feature: "File Size Limit", free: "10 MB", basic: "50 MB", pro: "100 MB" },
-                  { feature: "Questions/Month", free: "100", basic: "1,000", pro: "Unlimited" },
-                  { feature: "AI Model", free: "Basic", basic: "Advanced", pro: "Premium" },
-                  { feature: "Chat History Export", free: false, basic: true, pro: true },
-                  { feature: "Priority Support", free: false, basic: true, pro: true },
-                  { feature: "24/7 Support", free: false, basic: false, pro: true },
-                  { feature: "Team Collaboration", free: false, basic: false, pro: true },
-                  { feature: "Prompting Tips", free: false, basic: "4 tips", pro: "5+ tips" },
+                  { feature: "Documents", free: "5", basic: "50", pro: "Unlimited", enterprise: "Unlimited" },
+                  { feature: "File Size Limit", free: "10 MB", basic: "50 MB", pro: "100 MB", enterprise: "500 MB" },
+                  { feature: "Questions/Month", free: "100", basic: "1,000", pro: "Unlimited", enterprise: "Unlimited" },
+                  { feature: "AI Model", free: "Basic", basic: "Advanced", pro: "Premium", enterprise: "Dedicated" },
+                  { feature: "Chat History Export (Coming soon)", free: false, basic: true, pro: true, enterprise: true },
+                  { feature: "Priority Support", free: false, basic: true, pro: true, enterprise: true },
+                  { feature: "24/7 Support", free: false, basic: false, pro: true, enterprise: true },
+                  { feature: "Team Collaboration (Coming soon)", free: false, basic: false, pro: true, enterprise: true },
+                  { feature: "Prompting Tips", free: false, basic: "Role packs", pro: "Role packs", enterprise: "Custom" },
                 ].map((row, idx) => (
                   <tr key={idx} className={`border-b ${isDark ? "border-white/[0.06]" : "border-slate-100/80"}`}>
-                    <td className={`py-3 px-4 ${isDark ? "text-white" : "text-slate-900"}`}>{row.feature}</td>
+                    <td className={`sticky left-0 z-10 py-3 px-4 ${isDark ? "bg-[#0f172a]/95 text-white" : "bg-white/95 text-slate-900"}`}>{row.feature}</td>
                     <td className="py-3 px-4">
                       <div className="flex justify-center items-center">
                         {typeof row.free === "boolean" ? (
@@ -1171,6 +1284,13 @@ export default function UpgradePlanPage({ resolvedTheme = "dark", user }) {
                         {typeof row.pro === "boolean" ? (
                           row.pro ? <span className="text-green-500"><IconCheck /></span> : <span className="text-gray-400"><IconMinus /></span>
                         ) : <span className={isDark ? "text-purple-400" : "text-purple-600"}>{row.pro}</span>}
+                      </div>
+                    </td>
+                    <td className="py-3 px-4">
+                      <div className="flex justify-center items-center">
+                        {typeof row.enterprise === "boolean" ? (
+                          row.enterprise ? <span className="text-green-500"><IconCheck /></span> : <span className="text-gray-400"><IconMinus /></span>
+                        ) : <span className={isDark ? "text-amber-400" : "text-amber-600"}>{row.enterprise}</span>}
                       </div>
                     </td>
                   </tr>
@@ -1215,7 +1335,7 @@ export default function UpgradePlanPage({ resolvedTheme = "dark", user }) {
                 Why choose yearly billing?
               </h3>
               <p className={`text-sm ${isDark ? "text-gray-400" : "text-slate-600"}`}>
-                Yearly billing saves you significantly! Basic: ₹9,999/year (save ~17%). Pro: ₹24,999/year (save ~30%). Plus, GST (18%) is included in all prices.
+                Yearly billing saves you significantly! Basic: ₹9,999/year (save ~17%). Pro: ₹24,999/year (save ~30%). Prices shown exclude 18% GST, which is added at checkout.
               </p>
             </div>
             <div>

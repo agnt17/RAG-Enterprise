@@ -10,92 +10,104 @@
 # - Tests shouldn't cost money (API calls)
 # =============================================================================
 
-import pytest
-from unittest.mock import patch, MagicMock
-import json
-import main
-from openpyxl import load_workbook
+from unittest.mock import patch
+
+from database import Document, UsageLog
 
 
 class TestHealthEndpoints:
-    """Tests for health check and root endpoints."""
-    
-    def test_root_endpoint_returns_ok(self, client):
+    """Tests for health check endpoints."""
+
+    def test_health_endpoint_returns_ok(self, client):
         """
         WHY: Load balancers and monitoring need health checks.
-        WHAT: Root endpoint should return 200.
+        WHAT: /health endpoint should return 200 with minimal ok status.
         """
-        response = client.get("/")
-        
+        response = client.get("/health")
+
         assert response.status_code == 200
-    
+        assert response.json().get("status") == "ok"
+
     def test_docs_endpoint_accessible(self, client):
         """
         WHY: Developers need API documentation.
         WHAT: /docs should be accessible.
         """
         response = client.get("/docs")
-        
+
         # FastAPI serves docs at /docs
         assert response.status_code == 200
 
 
 class TestDocumentsEndpoint:
     """Tests for GET /documents endpoint."""
-    
+
     def test_documents_requires_auth(self, client):
         """
         WHY: Document list is private user data.
         WHAT: Should reject unauthenticated requests.
         """
         response = client.get("/documents")
-        
+
         assert response.status_code in [401, 403]
-    
+
     def test_documents_returns_empty_list_for_new_user(self, client, registered_user):
         """
         WHY: New users have no documents.
-        WHAT: Should return empty array, not error.
+        WHAT: Should return empty documents list, not error.
         """
         response = client.get("/documents", headers=registered_user["headers"])
-        
+
         assert response.status_code == 200
         data = response.json()
-        
-        assert isinstance(data, list)
-        assert len(data) == 0
+
+        assert isinstance(data, dict)
+        assert data.get("documents") == []
 
 
 class TestUploadEndpoint:
     """Tests for POST /upload endpoint."""
-    
+
     def test_upload_requires_auth(self, client):
         """
         WHY: Uploads are user-specific.
         WHAT: Should reject unauthenticated uploads.
         """
-        # Create a fake PDF file
         files = {"file": ("test.pdf", b"%PDF-1.4 fake content", "application/pdf")}
         response = client.post("/upload", files=files)
-        
+
         assert response.status_code in [401, 403]
-    
+
     def test_upload_rejects_non_pdf(self, client, registered_user):
         """
         WHY: Only PDF documents are supported.
         WHAT: Should reject non-PDF files.
         """
         files = {"file": ("test.txt", b"just some text", "text/plain")}
-        response = client.post("/upload", files=files, headers=registered_user["headers"])
-        
-        # Should reject with 400 Bad Request
+        with patch("main.is_supabase_configured", return_value=True):
+            response = client.post("/upload", files=files, headers=registered_user["headers"])
+
         assert response.status_code == 400
         assert "PDF" in response.json().get("detail", "").upper()
+
+    def test_upload_sanitizes_path_traversal_filename(self, client, registered_user, db):
+        files = {"file": ("../../secrets/evil?.pdf", b"%PDF-1.4 fake content", "application/pdf")}
+        with patch("main.is_supabase_configured", return_value=True), patch(
+            "main.upload_document", return_value={"stored_filename": "doc_safe.pdf"}
+        ), patch("main._run_ingest"):
+            response = client.post("/upload", files=files, headers=registered_user["headers"])
+
+        assert response.status_code == 200
+        filename = response.json()["filename"]
+        assert ".." not in filename
+        assert "/" not in filename
+        assert "\\" not in filename
+        assert filename.endswith(".pdf")
 
 
 class TestQueryEndpoint:
     """Tests for POST /query endpoint."""
-    
+
     def test_query_requires_auth(self, client):
         """
         WHY: Queries are user-specific.
@@ -104,24 +116,45 @@ class TestQueryEndpoint:
         response = client.post("/query", json={
             "question": "What is this document about?"
         })
-        
+
         assert response.status_code in [401, 403]
-    
-    def test_query_requires_document_id(self, client, registered_user):
+
+    def test_query_requires_active_document(self, client, registered_user):
         """
-        WHY: Queries are scoped to a specific document.
-        WHAT: Should require document_id header.
+        WHY: Queries require an active uploaded document.
+        WHAT: Should return 400 when user has no active document.
         """
         response = client.post(
             "/query",
             json={"question": "Test question?"},
-            headers=registered_user["headers"]
-            # Missing X-Document-ID header
+            headers=registered_user["headers"],
         )
-        
-        # Should fail - document not specified
-        assert response.status_code in [400, 404, 422]
-    
+
+        assert response.status_code == 400
+        assert "upload a pdf" in response.json().get("detail", "").lower()
+
+    def test_query_rejects_pending_document(self, client, registered_user, db):
+        pending_doc = Document(
+            id="doc-pending-1",
+            user_id=registered_user["user_id"],
+            filename="pending.pdf",
+            file_path="user/doc-pending-1.pdf",
+            file_size="1234",
+            is_active=True,
+            status="pending",
+        )
+        db.add(pending_doc)
+        db.commit()
+
+        response = client.post(
+            "/query",
+            json={"question": "Summarize this"},
+            headers=registered_user["headers"],
+        )
+
+        assert response.status_code == 409
+        assert "indexing" in response.json().get("detail", "").lower()
+
     def test_query_rejects_empty_question(self, client, registered_user):
         """
         WHY: Empty questions waste resources.
@@ -130,41 +163,68 @@ class TestQueryEndpoint:
         response = client.post(
             "/query",
             json={"question": ""},
-            headers={
-                **registered_user["headers"],
-                "X-Document-ID": "some-doc-id"
-            }
+            headers=registered_user["headers"],
         )
-        
-        # Either validation error or document not found
-        assert response.status_code in [400, 404, 422]
+
+        assert response.status_code == 422
+
+    def test_query_rejects_oversized_question(self, client, registered_user):
+        response = client.post(
+            "/query",
+            json={"question": "x" * 4001},
+            headers=registered_user["headers"],
+        )
+
+        assert response.status_code == 422
 
 
-class TestConversationEndpoint:
-    """Tests for GET /conversation endpoint."""
-    
-    def test_conversation_requires_auth(self, client):
-        """
-        WHY: Conversation history is private.
-        WHAT: Should reject unauthenticated requests.
-        """
-        response = client.get("/conversation")
-        
+class TestHistoryAndAnalyticsEndpoints:
+    """Tests for GET /history and GET /analytics endpoints."""
+
+    def test_history_requires_auth(self, client):
+        response = client.get("/history")
+
         assert response.status_code in [401, 403]
-    
-    def test_conversation_requires_document_id(self, client, registered_user):
-        """
-        WHY: Conversations are per-document.
-        WHAT: Should require document_id.
-        """
-        response = client.get(
-            "/conversation",
-            headers=registered_user["headers"]
-            # Missing X-Document-ID
+
+    def test_history_returns_empty_for_new_user(self, client, registered_user):
+        response = client.get("/history", headers=registered_user["headers"])
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["messages"] == []
+        assert data["document"] is None
+
+    def test_analytics_aggregates_json_usage_logs(self, client, registered_user, db):
+        doc = Document(
+            id="doc-analytics-1",
+            user_id=registered_user["user_id"],
+            filename="tax_report.pdf",
+            file_path="user/doc-analytics-1.pdf",
+            file_size="1024",
+            is_active=True,
+            status="ready",
         )
-        
-        # Should fail or return empty
-        assert response.status_code in [200, 400, 404]
+        db.add(doc)
+        db.add(UsageLog(
+            user_id=registered_user["user_id"],
+            action="question",
+            extra_data='{"document_id": "doc-analytics-1", "question": "Q1"}',
+        ))
+        db.add(UsageLog(
+            user_id=registered_user["user_id"],
+            action="question",
+            extra_data='{"document_id": "doc-analytics-1", "question": "Q2"}',
+        ))
+        db.commit()
+
+        response = client.get("/analytics", headers=registered_user["headers"])
+        assert response.status_code == 200
+        top_docs = response.json().get("top_documents", [])
+        assert top_docs == [{
+            "document_id": "doc-analytics-1",
+            "filename": "tax_report.pdf",
+            "query_count": 2,
+        }]
 
 
 class TestUsageEndpoint:

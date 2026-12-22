@@ -9,10 +9,11 @@
 # Example: test_register_valid_data_returns_verification_pending
 # =============================================================================
 
-import pytest
+from datetime import datetime, timedelta
+from unittest.mock import patch
+
 from database import User
-from auth import hash_password
-import uuid
+from auth import hash_verification_value
 
 
 class TestRegister:
@@ -36,32 +37,20 @@ class TestRegister:
     
     def test_register_duplicate_email_fails(self, client, test_user_data, db):
         """
-        WHY: Prevent account hijacking by registering existing emails.
-        WHAT: Second registration with same email should fail.
+        WHY: Prevent account hijacking by registering existing verified emails.
+        WHAT: Unverified users can re-register (when cooldown permits), verified users cannot.
         """
-        # First registration
-        client.post("/register", json=test_user_data)
-        
-        # Manually verify the user to simulate completed registration
-        from sqlalchemy.orm import sessionmaker
-        from sqlalchemy import create_engine
-        from sqlalchemy.pool import StaticPool
-        
-        # Get user and verify them
-        engine = create_engine(
-            "sqlite:///:memory:",
-            connect_args={"check_same_thread": False},
-            poolclass=StaticPool,
-        )
-        
-        # For this test, we need to mark user as verified first
-        # The actual duplicate check happens after verification
-        # So we test: unverified users CAN re-register (updates password)
-        # verified users CANNOT re-register
-        
-        # Second registration should succeed (updates unverified user)
-        response = client.post("/register", json=test_user_data)
-        assert response.status_code == 200  # Can re-register if not verified
+        first = client.post("/register", json=test_user_data)
+        assert first.status_code == 200
+
+        # Mark user as verified in test DB
+        user = db.query(User).filter(User.email == test_user_data["email"].lower()).first()
+        user.email_verified = True
+        db.commit()
+
+        second = client.post("/register", json=test_user_data)
+        assert second.status_code == 400
+        assert "already registered" in second.json().get("detail", "").lower()
     
     def test_register_weak_password_fails(self, client, test_user_data):
         """
@@ -69,10 +58,10 @@ class TestRegister:
         WHAT: Passwords missing required chars should be rejected.
         """
         weak_passwords = [
-            "Short1!",       # Too short (< 8 chars)
-            "noletter123!",  # No uppercase or lowercase letters - actually has letters
-            "NoNumber!!!",   # No digits
-            "NoSpecial123",  # No special characters
+            "Short1!",     # Too short (< 8 chars)
+            "12345678!",   # No letters
+            "NoNumber!!!", # No digits
+            "NoSpecial123",# No special characters
         ]
         
         for weak_pass in weak_passwords:
@@ -192,7 +181,7 @@ class TestMe:
         assert data["email"] == registered_user["email"]
         assert data["name"] == registered_user["name"]
         assert "plan" in data
-        assert "created_at" in data
+        assert "has_password" in data
     
     def test_me_without_token_fails(self, client):
         """
@@ -343,3 +332,95 @@ class TestPasswordValidation:
         
         # Should pass validation (may still need verification)
         assert response.status_code == 200
+
+
+class TestSecurityHardening:
+    """Regression tests for account hijack prevention, revocation, and deactivation."""
+
+    def test_disabled_user_cannot_login_or_use_token(self, client, registered_user, test_user_data, db):
+        user = db.query(User).filter(User.id == registered_user["user_id"]).first()
+        user.is_active = False
+        db.commit()
+
+        me_res = client.get("/me", headers=registered_user["headers"])
+        assert me_res.status_code == 403
+
+        login_res = client.post("/login", json={
+            "email": registered_user["email"],
+            "password": test_user_data["password"],
+        })
+        assert login_res.status_code == 403
+
+    def test_password_change_rotates_token_version_and_revokes_old_jwt(self, client, registered_user, test_user_data):
+        res = client.put(
+            "/profile/details",
+            json={
+                "current_password": test_user_data["password"],
+                "new_password": "BrandNewPass123!",
+            },
+            headers=registered_user["headers"],
+        )
+        assert res.status_code == 200
+        new_token = res.json().get("token")
+        assert new_token
+
+        # Old JWT should now fail token_version check
+        old_me = client.get("/me", headers=registered_user["headers"])
+        assert old_me.status_code == 401
+
+        # New JWT should succeed
+        new_me = client.get("/me", headers={"Authorization": f"Bearer {new_token}"})
+        assert new_me.status_code == 200
+
+    def test_google_login_clears_pre_registered_unverified_password(self, client, test_user_data, db):
+        # Attacker pre-registers victim's email with password before victim verifies
+        reg = client.post("/register", json=test_user_data)
+        assert reg.status_code == 200
+
+        google_info = {
+            "email": test_user_data["email"],
+            "name": "Real Owner",
+            "sub": "google-owner-sub-1",
+            "picture": "https://example.com/avatar.jpg",
+        }
+        with patch("main.verify_google_token", return_value=google_info):
+            res = client.post(
+                "/auth/google",
+                json={"token": "fake-google-token", "accept_terms": True, "accept_privacy": True},
+            )
+        assert res.status_code == 200
+
+        db.expire_all()
+        user = db.query(User).filter(User.email == test_user_data["email"]).first()
+        assert user.email_verified is True
+        assert user.hashed_password is None
+        assert user.google_id == "google-owner-sub-1"
+
+        # Attacker's old pre-registered password must no longer work
+        login_res = client.post("/login", json={
+            "email": test_user_data["email"],
+            "password": test_user_data["password"],
+        })
+        assert login_res.status_code == 401
+
+    def test_verify_email_with_valid_otp_returns_token(self, client, test_user_data, db):
+        reg = client.post("/register", json=test_user_data)
+        assert reg.status_code == 200
+
+        otp = "123456"
+        user = db.query(User).filter(User.email == test_user_data["email"]).first()
+        user.email_verification_code_hash = hash_verification_value(otp)
+        user.email_verification_expires_at = datetime.utcnow() + timedelta(minutes=15)
+        db.commit()
+
+        verify_res = client.post("/verify-email", json={
+            "email": test_user_data["email"],
+            "otp": otp,
+        })
+        assert verify_res.status_code == 200
+        assert verify_res.json().get("token")
+        assert verify_res.json()["user"]["email"] == test_user_data["email"]
+
+        db.expire_all()
+        verified_user = db.query(User).filter(User.email == test_user_data["email"]).first()
+        assert verified_user.email_verified is True

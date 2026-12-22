@@ -9,8 +9,8 @@ export const themes = {
     // Typography
     title:   "text-[#1d1d1f]",
     label:   "text-[#1d1d1f]",
-    subtext: "text-[#94a3b8]",
-    muted:   "text-[#94a3b8]",
+    subtext: "text-slate-600",
+    muted:   "text-slate-600",
 
     // Messages
     msgUser:    "bg-[#0071e3] text-white rounded-tr-sm shadow-sm",
@@ -54,8 +54,8 @@ export const themes = {
     // Typography
     title:   "text-[#f5f5f7]",
     label:   "text-[#f5f5f7]",
-    subtext: "text-[#86868b]",
-    muted:   "text-[#86868b]",
+    subtext: "text-[#a1a1aa]",
+    muted:   "text-[#a1a1aa]",
 
     // Messages
     msgUser:    "bg-[#0a84ff] text-white rounded-tr-sm shadow-sm",

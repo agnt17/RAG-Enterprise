@@ -1,4 +1,4 @@
-from sqlalchemy import create_engine, Column, String, DateTime, Boolean, Integer, Enum, inspect, text, Float
+from sqlalchemy import create_engine, Column, String, DateTime, Boolean, Integer, inspect, text, Float
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker
 from dotenv import load_dotenv
@@ -69,6 +69,9 @@ class User(Base):
     privacy_accepted_at           = Column(DateTime, nullable=True)
     terms_version                 = Column(String, nullable=True)
     privacy_version               = Column(String, nullable=True)
+    # Auth session versioning and plan cycle tracking
+    token_version                 = Column(Integer, default=0)
+    plan_cycle_days               = Column(Integer, nullable=True)
 
 # ── DOCUMENT TABLE ─────────────────────────────────────────
 # Each uploaded PDF gets its own row
@@ -154,6 +157,8 @@ class Payment(Base):
     base_amount         = Column(Float, nullable=True)      # Before discount
     discount_amount     = Column(Float, default=0)          # Coupon discount
     gst_amount          = Column(Float, nullable=True)      # GST component
+    net_paid_ex_gst     = Column(Float, nullable=True)      # Actual paid pre-GST amount for proration
+    expected_amount_paise = Column(Integer, nullable=True)  # Server-computed expected Razorpay order amount
     coupon_code         = Column(String, nullable=True)     # Applied coupon
     status              = Column(String, default="pending") # pending, success, failed, refunded
     payment_method      = Column(String, nullable=True)     # card, upi, netbanking
@@ -215,6 +220,8 @@ def _ensure_user_columns():
         "cancelled_at": "ALTER TABLE users ADD COLUMN cancelled_at TIMESTAMP",
         # Profession for targeted tips
         "profession": "ALTER TABLE users ADD COLUMN profession VARCHAR",
+        "token_version": "ALTER TABLE users ADD COLUMN token_version INTEGER DEFAULT 0",
+        "plan_cycle_days": "ALTER TABLE users ADD COLUMN plan_cycle_days INTEGER",
     }
 
     with engine.begin() as connection:
@@ -305,6 +312,8 @@ def _ensure_payment_columns():
         "base_amount": "ALTER TABLE payments ADD COLUMN base_amount FLOAT",
         "discount_amount": "ALTER TABLE payments ADD COLUMN discount_amount FLOAT DEFAULT 0",
         "gst_amount": "ALTER TABLE payments ADD COLUMN gst_amount FLOAT",
+        "net_paid_ex_gst": "ALTER TABLE payments ADD COLUMN net_paid_ex_gst FLOAT",
+        "expected_amount_paise": "ALTER TABLE payments ADD COLUMN expected_amount_paise INTEGER",
         "coupon_code": "ALTER TABLE payments ADD COLUMN coupon_code VARCHAR",
         "status": "ALTER TABLE payments ADD COLUMN status VARCHAR DEFAULT 'pending'",
         "payment_method": "ALTER TABLE payments ADD COLUMN payment_method VARCHAR",

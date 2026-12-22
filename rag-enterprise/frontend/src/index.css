@@ -16,7 +16,7 @@ html {
 body {
   margin: 0;
   min-height: 100dvh;
-  overflow-x: hidden;
+  overflow-x: clip;
 }
 
 #root {
@@ -93,4 +93,15 @@ body {
 /* Ensure all enabled buttons show pointer cursor */
 button:not(:disabled) {
   cursor: pointer;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  .animate-pulse-dot,
+  .skeleton-light,
+  .skeleton-dark {
+    animation: none;
+  }
 }

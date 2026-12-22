@@ -16,29 +16,34 @@ export default function DocumentRow({
   const [menuPosition, setMenuPosition] = useState({ top: 0, left: 0 })
   const isOpen = openMenuId === doc.id
 
-  useEffect(() => {
-    if (!isOpen || !actionButtonRef.current) return
+  const computeMenuPosition = () => {
+    if (!actionButtonRef.current) return
     const rect = actionButtonRef.current.getBoundingClientRect()
     const menuWidth = 144
+    const menuHeight = 132
     const margin = 8
     const fitsRight = rect.right + margin + menuWidth <= window.innerWidth - margin
     const left = fitsRight
       ? rect.right + margin
       : Math.max(margin, rect.left - menuWidth - margin)
-    setMenuPosition({
-      top: rect.top + rect.height / 2,
-      left,
-    })
-  }, [isOpen])
+    const centeredTop = rect.top + rect.height / 2 - menuHeight / 2
+    const top = Math.min(Math.max(margin, centeredTop), window.innerHeight - menuHeight - margin)
+    setMenuPosition({ top, left })
+  }
 
   useEffect(() => {
     if (!isOpen) return
     const closeMenu = () => setOpenMenuId(null)
+    const onKeyDown = (e) => {
+      if (e.key === "Escape") closeMenu()
+    }
     window.addEventListener("resize", closeMenu)
     window.addEventListener("scroll", closeMenu, true)
+    window.addEventListener("keydown", onKeyDown)
     return () => {
       window.removeEventListener("resize", closeMenu)
       window.removeEventListener("scroll", closeMenu, true)
+      window.removeEventListener("keydown", onKeyDown)
     }
   }, [isOpen, setOpenMenuId])
 
@@ -46,10 +51,19 @@ export default function DocumentRow({
     <motion.div
       variants={staggerItemLeft}
       layout
+      role="button"
+      tabIndex={isPending ? -1 : 0}
+      aria-disabled={isPending}
       onClick={() => !switching && !isPending && onSwitch(doc)}
+      onKeyDown={e => {
+        if ((e.key === "Enter" || e.key === " ") && !switching && !isPending) {
+          e.preventDefault()
+          onSwitch(doc)
+        }
+      }}
       whileHover={!isActive && !isPending ? { x: 2 } : {}}
       transition={ease.springGentle}
-      className={`group relative flex items-start gap-2.5 px-2.5 py-2.5 rounded-xl
+      className={`group relative flex items-start gap-2.5 px-2.5 py-2.5 rounded-xl outline-none focus-visible:ring-2 focus-visible:ring-sky-500/60
         ${isPending ? "cursor-default opacity-60" : "cursor-pointer"}
         transition-colors duration-150
         ${isActive ? t.docRowActive : t.docRow}`}
@@ -85,22 +99,35 @@ export default function DocumentRow({
       <div className="relative shrink-0" onClick={e => e.stopPropagation()}>
         <motion.button
           ref={actionButtonRef}
-          onClick={e => { e.stopPropagation(); setOpenMenuId(openMenuId === doc.id ? null : doc.id) }}
+          type="button"
+          aria-label={`Actions for ${doc.filename}`}
+          aria-haspopup="menu"
+          aria-expanded={isOpen}
+          onClick={e => {
+            e.stopPropagation()
+            if (isOpen) {
+              setOpenMenuId(null)
+            } else {
+              computeMenuPosition()
+              setOpenMenuId(doc.id)
+            }
+          }}
           whileHover={{ scale: 1.12 }}
           whileTap={{ scale: 0.88 }}
           transition={ease.springBouncy}
-          className={`w-7 h-7 sm:w-6 sm:h-6 rounded-md flex items-center justify-center
-            opacity-70 lg:opacity-0 lg:group-hover:opacity-100 transition-opacity duration-150 ${t.docAction}`}
+          className={`w-8 h-8 sm:w-7 sm:h-7 rounded-md flex items-center justify-center
+            opacity-80 [@media(hover:none)]:opacity-95 ${isOpen ? "lg:opacity-100" : "lg:opacity-0 lg:group-hover:opacity-100 lg:group-focus-within:opacity-100"} transition-opacity duration-150 ${t.docAction}`}
         >
           <MoreVertical size={14} />
         </motion.button>
 
         {isOpen && createPortal(
           <motion.div
+            role="menu"
             {...dropdownVariants}
             style={{ top: `${menuPosition.top}px`, left: `${menuPosition.left}px` }}
             onClick={e => e.stopPropagation()}
-            className={`fixed -translate-y-1/2 z-[80] w-36 rounded-xl border shadow-xl overflow-hidden ${t.dropdownBg}`}
+            className={`fixed z-[80] w-36 rounded-xl border shadow-xl overflow-hidden ${t.dropdownBg}`}
           >
             {[
               { label: "Preview",  icon: <Eye size={12} />,      action: onPreview,  cls: t.docAction },
@@ -113,6 +140,8 @@ export default function DocumentRow({
                 : (
                   <motion.button
                     key={item.label}
+                    type="button"
+                    role="menuitem"
                     whileHover={{ x: 3 }}
                     transition={ease.springGentle}
                     onClick={e => { item.action(doc, e); setOpenMenuId(null) }}

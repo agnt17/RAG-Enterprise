@@ -14,9 +14,14 @@
       a { color: #0369a1; text-decoration: none; }
       a:hover { text-decoration: underline; }
       .meta { color: #475569; font-size: 14px; }
-      table { width: 100%; border-collapse: collapse; margin-top: 10px; }
+      .table-scroll { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+      table { width: 100%; border-collapse: collapse; margin-top: 10px; min-width: 560px; }
       th, td { border: 1px solid #e2e8f0; padding: 10px; text-align: left; vertical-align: top; }
       th { background: #f1f5f9; }
+      @media (max-width: 640px) {
+        .wrap { margin: 20px auto; padding: 0 12px; }
+        .card { padding: 18px; }
+      }
     </style>
   </head>
   <body>
@@ -30,6 +35,7 @@
           It is maintained as a transparency reference and may be updated over time.
         </p>
 
+        <div class="table-scroll">
         <table>
           <thead>
             <tr>
@@ -42,9 +48,9 @@
           <tbody>
             <tr>
               <td>Supabase</td>
-              <td>Storage</td>
-              <td>Private file storage and retrieval</td>
-              <td>Uploaded documents, profile images, file metadata</td>
+              <td>Storage &amp; Database</td>
+              <td>Private file storage, retrieval, and PostgreSQL data storage</td>
+              <td>Uploaded documents, profile images, account/document metadata</td>
             </tr>
             <tr>
               <td>Pinecone</td>
@@ -71,10 +77,16 @@
               <td>Payment metadata, billing details, transaction IDs</td>
             </tr>
             <tr>
-              <td>Configured SMTP provider (for example, Gmail or SendGrid)</td>
+              <td>Resend</td>
               <td>Email</td>
               <td>Verification and transactional email delivery</td>
-              <td>Email address, verification content</td>
+              <td>Email address, name, verification content</td>
+            </tr>
+            <tr>
+              <td>Google</td>
+              <td>Authentication</td>
+              <td>Google Sign-In / OAuth identity verification</td>
+              <td>Google ID token, name, email, profile avatar URL</td>
             </tr>
             <tr>
               <td>Render</td>
@@ -84,12 +96,13 @@
             </tr>
             <tr>
               <td>Vercel</td>
-              <td>Frontend Hosting</td>
-              <td>Frontend deployment and delivery</td>
-              <td>Web request metadata and delivery logs</td>
+              <td>Frontend Hosting &amp; Analytics</td>
+              <td>Frontend deployment, delivery, and Web Analytics</td>
+              <td>Web request metadata, delivery logs, aggregated page metrics</td>
             </tr>
           </tbody>
         </table>
+        </div>
 
         <h2>Change Management</h2>
         <p>

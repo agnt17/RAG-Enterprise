@@ -1,14 +1,8 @@
 import { useState, useRef, useEffect } from "react"
 import { useNavigate } from "react-router-dom"
-import axios from "axios"
-import { toast } from "./Toast"
+import axios, { API } from "./lib/api"
+import { toast } from "./lib/toast"
 import { Spinner, ButtonLoader } from "./Loader"
-
-const API = (
-  import.meta.env.PROD
-    ? import.meta.env.VITE_API_URL
-    : (import.meta.env.VITE_API_URL || "http://127.0.0.1:8000")
-)?.replace(/\/$/, "")
 
 const IconArrowLeft = () => (
   <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -105,7 +99,7 @@ const planDetails = {
   }
 }
 
-export default function SettingsPage({ user: initialUser, resolvedTheme = "dark", token }) {
+export default function SettingsPage({ user: initialUser, resolvedTheme = "dark", token, onUserUpdate }) {
   const navigate = useNavigate()
   const fileInputRef = useRef(null)
 
@@ -116,8 +110,10 @@ export default function SettingsPage({ user: initialUser, resolvedTheme = "dark"
   const [loadingBilling, setLoadingBilling] = useState(true)
   const [showCancelModal, setShowCancelModal] = useState(false)
   const [cancelling, setCancelling] = useState(false)
+  const [avatarFailed, setAvatarFailed] = useState(false)
   const [formData, setFormData] = useState({
     name: "",
+    profession: "other",
     currentPassword: "",
     newPassword: "",
     confirmPassword: ""
@@ -170,9 +166,23 @@ export default function SettingsPage({ user: initialUser, resolvedTheme = "dark"
   useEffect(() => {
     if (initialUser) {
       setUser(initialUser)
-      setFormData(prev => ({ ...prev, name: initialUser.name || "" }))
+      setAvatarFailed(false)
+      setFormData(prev => ({
+        ...prev,
+        name: initialUser.name || "",
+        profession: initialUser.profession || "other",
+      }))
     }
   }, [initialUser])
+
+  useEffect(() => {
+    if (!showCancelModal) return
+    const onKeyDown = (e) => {
+      if (e.key === "Escape" && !cancelling) setShowCancelModal(false)
+    }
+    window.addEventListener("keydown", onKeyDown)
+    return () => window.removeEventListener("keydown", onKeyDown)
+  }, [showCancelModal, cancelling])
 
   // Warn user about unsaved changes before leaving
   useEffect(() => {
@@ -189,8 +199,15 @@ export default function SettingsPage({ user: initialUser, resolvedTheme = "dark"
 
   // Helper to calculate usage percentage
   const getUsagePercent = (used, limit) => {
-    if (limit === "Unlimited") return 0
+    if (typeof limit !== "number" || limit <= 0) return 0
     return Math.min((used / limit) * 100, 100)
+  }
+
+  const handleNavigateBack = () => {
+    if (hasUnsavedChanges && !window.confirm("You have unsaved changes. Leave without saving?")) {
+      return
+    }
+    navigate("/")
   }
 
   const handleInputChange = (e) => {
@@ -199,17 +216,20 @@ export default function SettingsPage({ user: initialUser, resolvedTheme = "dark"
   }
 
   const handlePhotoUpload = async (e) => {
-    const file = e.target.files[0]
+    const file = e.target.files?.[0]
     if (!file) return
 
-    if (!file.type.startsWith("image/")) {
-      toast.error("Please upload an image file")
+    const allowedTypes = ["image/jpeg", "image/png", "image/gif", "image/webp"]
+    if (!allowedTypes.includes(file.type)) {
+      toast.error("Please upload a JPG, PNG, GIF, or WebP image")
+      e.target.value = ""
       return
     }
 
     const maxSize = 5 * 1024 * 1024 // 5MB
     if (file.size > maxSize) {
       toast.error("Image size should be less than 5MB")
+      e.target.value = ""
       return
     }
 
@@ -218,23 +238,25 @@ export default function SettingsPage({ user: initialUser, resolvedTheme = "dark"
     uploadFormData.append("file", file)
 
     try {
-      const response = await axios.post(`${API}/profile/photo`, uploadFormData, {
+      await axios.post(`${API}/profile/photo`, uploadFormData, {
         headers: {
           Authorization: `Bearer ${token}`,
           "Content-Type": "multipart/form-data"
         }
       })
       toast.success("Profile photo updated successfully")
-      
-      // Refetch user data instead of full page reload
+      setAvatarFailed(false)
+
       const userRes = await axios.get(`${API}/me`, {
         headers: { Authorization: `Bearer ${token}` }
       })
       setUser(userRes.data)
+      onUserUpdate?.(userRes.data)
     } catch (err) {
       toast.error(err.response?.data?.detail || "Failed to upload photo")
     } finally {
       setUploading(false)
+      e.target.value = ""
     }
   }
 
@@ -245,12 +267,13 @@ export default function SettingsPage({ user: initialUser, resolvedTheme = "dark"
         headers: { Authorization: `Bearer ${token}` }
       })
       toast.success("Profile photo removed")
-      
-      // Refetch user data instead of full page reload
+      setAvatarFailed(false)
+
       const userRes = await axios.get(`${API}/me`, {
         headers: { Authorization: `Bearer ${token}` }
       })
       setUser(userRes.data)
+      onUserUpdate?.(userRes.data)
     } catch (err) {
       toast.error(err.response?.data?.detail || "Failed to remove photo")
     } finally {
@@ -266,11 +289,11 @@ export default function SettingsPage({ user: initialUser, resolvedTheme = "dark"
       })
       toast.success("Subscription cancelled. You'll retain access until the end of your billing period.")
       setShowCancelModal(false)
-      // Refresh user data
       const userRes = await axios.get(`${API}/me`, {
         headers: { Authorization: `Bearer ${token}` }
       })
       setUser(userRes.data)
+      onUserUpdate?.(userRes.data)
     } catch (err) {
       toast.error(err.response?.data?.detail || "Failed to cancel subscription")
     } finally {
@@ -294,7 +317,8 @@ export default function SettingsPage({ user: initialUser, resolvedTheme = "dark"
     setSaving(true)
     try {
       const updateData = {
-        name: formData.name
+        name: formData.name,
+        profession: formData.profession,
       }
 
       if (formData.newPassword) {
@@ -302,12 +326,24 @@ export default function SettingsPage({ user: initialUser, resolvedTheme = "dark"
         updateData.new_password = formData.newPassword
       }
 
-      await axios.put(`${API}/profile/details`, updateData, {
+      const res = await axios.put(`${API}/profile/details`, updateData, {
         headers: { Authorization: `Bearer ${token}` }
       })
 
+      const activeToken = res.data?.token || token
+      if (res.data?.token) {
+        localStorage.setItem("token", res.data.token)
+        axios.defaults.headers.common["Authorization"] = `Bearer ${res.data.token}`
+      }
+
+      const userRes = await axios.get(`${API}/me`, {
+        headers: { Authorization: `Bearer ${activeToken}` }
+      })
+      setUser(userRes.data)
+      onUserUpdate?.(userRes.data)
+
       toast.success("Profile updated successfully")
-      setFormData({ ...formData, currentPassword: "", newPassword: "", confirmPassword: "" })
+      setFormData(prev => ({ ...prev, currentPassword: "", newPassword: "", confirmPassword: "" }))
       setHasUnsavedChanges(false)
     } catch (err) {
       toast.error(err.response?.data?.detail || "Failed to update profile")
@@ -318,11 +354,13 @@ export default function SettingsPage({ user: initialUser, resolvedTheme = "dark"
 
   // Get profile image or generate initial
   const getProfileDisplay = () => {
-    if (user?.picture) {
+    if (user?.picture && !avatarFailed) {
       return (
         <img
           src={user.picture}
           alt="Profile"
+          referrerPolicy="no-referrer"
+          onError={() => setAvatarFailed(true)}
           className="w-24 h-24 rounded-full object-cover border-4 border-white/10"
         />
       )
@@ -340,19 +378,21 @@ export default function SettingsPage({ user: initialUser, resolvedTheme = "dark"
   // Show loading spinner while user data is being fetched
   if (!user) {
     return (
-      <div className="min-h-screen flex items-center justify-center">
+      <div className="min-h-[100dvh] flex items-center justify-center">
         <Spinner />
       </div>
     )
   }
 
   return (
-    <div className="min-h-screen">
+    <div className="min-h-[100dvh]">
       {/* Header */}
       <div className={`sticky top-0 z-10 border-b ${isDark ? "bg-black/20 backdrop-blur-xl border-white/[0.08]" : "bg-white/70 backdrop-blur-xl border-slate-200/50"}`}>
         <div className="max-w-4xl mx-auto px-4 sm:px-6 py-4 flex items-center gap-3 sm:gap-4">
           <button
-            onClick={() => navigate("/")}
+            type="button"
+            aria-label="Back to DocMind"
+            onClick={handleNavigateBack}
             className={`w-9 h-9 rounded-lg flex items-center justify-center transition-colors cursor-pointer
               ${isDark ? "hover:bg-white/[0.08] text-[#86868b]" : "hover:bg-white/60 text-slate-600"}`}
           >
@@ -603,12 +643,14 @@ export default function SettingsPage({ user: initialUser, resolvedTheme = "dark"
             <form onSubmit={handleSaveDetails} className="space-y-5">
               {/* Name */}
               <div>
-                <label className={`block text-sm font-medium mb-2 ${isDark ? "text-gray-300" : "text-slate-700"}`}>
+                <label htmlFor="settings-name" className={`block text-sm font-medium mb-2 ${isDark ? "text-gray-300" : "text-slate-700"}`}>
                   Name
                 </label>
                 <input
+                  id="settings-name"
                   type="text"
                   name="name"
+                  autoComplete="name"
                   value={formData.name}
                   onChange={handleInputChange}
                   className={`w-full px-4 py-2.5 rounded-lg border transition-colors
@@ -619,9 +661,30 @@ export default function SettingsPage({ user: initialUser, resolvedTheme = "dark"
                 />
               </div>
 
+              {/* Profession */}
+              <div>
+                <label htmlFor="settings-profession" className={`block text-sm font-medium mb-2 ${isDark ? "text-gray-300" : "text-slate-700"}`}>
+                  Practice / Work Type
+                </label>
+                <select
+                  id="settings-profession"
+                  name="profession"
+                  value={formData.profession}
+                  onChange={handleInputChange}
+                  className={`w-full px-4 py-2.5 rounded-lg border transition-colors
+                    ${isDark
+                      ? "bg-slate-900/90 border-white/[0.1] text-[#f5f5f7] focus:border-white/[0.2]"
+                      : "bg-white/80 border-slate-200/70 text-slate-900 focus:border-[#0071e3]/40"}`}
+                >
+                  <option value="law_firm">Law Firm / Legal</option>
+                  <option value="ca_firm">CA / Tax & Audit</option>
+                  <option value="other">Business / General</option>
+                </select>
+              </div>
+
               {/* Email (Disabled) */}
               <div>
-                <label className={`block text-sm font-medium mb-2 ${isDark ? "text-gray-300" : "text-slate-700"}`}>
+                <label htmlFor="settings-email" className={`block text-sm font-medium mb-2 ${isDark ? "text-gray-300" : "text-slate-700"}`}>
                   Email
                   <span className={`ml-2 inline-flex items-center gap-1 text-xs font-normal ${isDark ? "text-gray-500" : "text-slate-500"}`}>
                     <IconLock />
@@ -629,6 +692,7 @@ export default function SettingsPage({ user: initialUser, resolvedTheme = "dark"
                   </span>
                 </label>
                 <input
+                  id="settings-email"
                   type="email"
                   value={user?.email || ""}
                   disabled
@@ -718,7 +782,7 @@ export default function SettingsPage({ user: initialUser, resolvedTheme = "dark"
                 </button>
                 <button
                   type="button"
-                  onClick={() => navigate("/")}
+                  onClick={handleNavigateBack}
                   className={`w-full sm:w-auto px-6 py-2.5 rounded-lg text-sm font-medium transition-colors cursor-pointer
                     ${isDark ? "bg-white/[0.08] hover:bg-white/[0.12] text-[#f5f5f7]" : "bg-white/60 hover:bg-white/80 text-slate-700"}`}
                 >
@@ -774,12 +838,24 @@ export default function SettingsPage({ user: initialUser, resolvedTheme = "dark"
                           </p>
                         </div>
                       </div>
-                      <div className="text-right">
+                      <div className="text-left sm:text-right">
                         <p className={`font-semibold ${isDark ? "text-white" : "text-slate-900"}`}>
                           ₹{payment.amount?.toLocaleString('en-IN')}
                         </p>
-                        <p className={`text-xs text-green-500`}>
-                          Paid
+                        <p className={`text-xs ${
+                          payment.status === "success"
+                            ? "text-green-500"
+                            : payment.status === "failed"
+                              ? "text-red-500"
+                              : "text-amber-500"
+                        }`}>
+                          {payment.status === "success"
+                            ? "Paid"
+                            : payment.status === "failed"
+                              ? "Failed"
+                              : payment.status === "pending"
+                                ? "Pending"
+                                : (payment.status || "Unknown")}
                         </p>
                       </div>
                     </div>
@@ -869,14 +945,25 @@ export default function SettingsPage({ user: initialUser, resolvedTheme = "dark"
 
       {/* Cancel Subscription Modal */}
       {showCancelModal && (
-        <div className="fixed inset-0 bg-black/60 flex items-center justify-center z-50 p-4">
-          <div className={`max-w-md w-full rounded-2xl p-5 sm:p-6 ${isDark ? "bg-black/80 backdrop-blur-2xl border border-white/[0.1]" : "bg-white/90 backdrop-blur-2xl border border-white/90"}`}>
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="cancel-modal-title"
+          className="fixed inset-0 bg-black/60 flex items-center justify-center z-50 p-4"
+          onClick={() => !cancelling && setShowCancelModal(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className={`max-w-md w-full max-h-[90dvh] overflow-y-auto rounded-2xl p-5 sm:p-6 ${isDark ? "bg-black/80 backdrop-blur-2xl border border-white/[0.1]" : "bg-white/90 backdrop-blur-2xl border border-white/90"}`}
+          >
             <div className="flex justify-between items-center mb-4">
-              <h3 className={`text-lg font-semibold ${isDark ? "text-white" : "text-slate-900"}`}>
+              <h3 id="cancel-modal-title" className={`text-lg font-semibold ${isDark ? "text-white" : "text-slate-900"}`}>
                 Cancel Subscription?
               </h3>
-              <button 
-                onClick={() => setShowCancelModal(false)}
+              <button
+                type="button"
+                aria-label="Close cancel subscription dialog"
+                onClick={() => !cancelling && setShowCancelModal(false)}
                 className={`p-2 rounded-lg transition-colors cursor-pointer ${
                   isDark ? "hover:bg-white/[0.08] text-[#86868b]" : "hover:bg-white/60 text-slate-600"
                 }`}

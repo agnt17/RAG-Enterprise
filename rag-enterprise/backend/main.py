@@ -1,29 +1,31 @@
 from fastapi import FastAPI, UploadFile, File, Depends, HTTPException, Request, BackgroundTasks
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
-from pydantic import BaseModel, EmailStr
+from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy.orm import Session
-from database import get_db, create_tables, ensure_user_columns, User, Document, DocumentChunk, Conversation, ProfileImageSource, Coupon, CouponUsage, Payment, SessionLocal
+from database import get_db, create_tables, ensure_user_columns, User, Document, DocumentChunk, Conversation, ProfileImageSource, Coupon, CouponUsage, Payment, UsageLog, EmailLog, SessionLocal
 from auth import (hash_password, verify_password, create_token,
+                  create_google_consent_token, decode_google_consent_token,
                   validate_password_strength,
                   get_current_user, verify_google_token,
                   get_or_create_google_user, normalize_email,
                   generate_otp_code, generate_magic_token,
-                  hash_verification_value, JWT_SECRET)
+                  hash_verification_value)
 from email_service import send_verification_email, send_welcome_email, send_payment_receipt_email
-from ingest import ingest_pdf
 from supabase_storage import (
     is_supabase_configured, ensure_buckets_exist,
     upload_profile_image, delete_profile_image,
-    upload_document, get_document_url, download_document, delete_document as delete_stored_document
+    upload_document, get_document_url, download_document, delete_document as delete_stored_document,
+    sanitize_filename
 )
 from slowapi import Limiter, _rate_limit_exceeded_handler
-from sqlalchemy import and_
+from sqlalchemy import text
 from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
-import os, uuid, json, tempfile
+import hmac, io, os, uuid, json, tempfile, urllib.parse
 from datetime import datetime, timedelta
-from typing import Optional
+from PIL import Image, UnidentifiedImageError
 
 # ── App setup ──────────────────────────────────────────────
 limiter = Limiter(key_func=get_remote_address)
@@ -72,7 +74,8 @@ class LoginRequest(BaseModel):
     password: str
 
 class GoogleAuthRequest(BaseModel):
-    token: str
+    token: str | None = None
+    consent_token: str | None = None
     accept_terms: bool = False
     accept_privacy: bool = False
 
@@ -87,31 +90,18 @@ class ResendVerificationRequest(BaseModel):
     email: EmailStr
 
 class QueryRequest(BaseModel):
-    question: str
+    question: str = Field(min_length=1, max_length=4000)
 
 class ProfileUpdateRequest(BaseModel):
-    name: Optional[str] = None
-    current_password: Optional[str] = None
-    new_password: Optional[str] = None
-    profession: Optional[str] = None  # "law_firm", "ca_firm", "other"
+    name: str | None = None
+    current_password: str | None = None
+    new_password: str | None = None
+    profession: str | None = None  # "law_firm", "ca_firm", "other"
 
-
-class BugReportRequest(BaseModel):
-    name: Optional[str] = None
-    email: Optional[EmailStr] = None
-    route: Optional[str] = None
-    category: str
-    severity: str
-    title: str
-    description: str
-    steps_to_reproduce: Optional[str] = None
-    browser: Optional[str] = None
-    device: Optional[str] = None
-    additional_context: Optional[str] = None
 
 class AdminCleanupRequest(BaseModel):
-    mode: str = "all"  # "all", "test", or specific filter
-    email_filter: Optional[str] = None
+    mode: str = "test"  # "test", "filter", or "all"
+    email_filter: str | None = None
     confirm: bool = False
     delete_upload_files: bool = True
     skip_pinecone: bool = False
@@ -119,7 +109,7 @@ class AdminCleanupRequest(BaseModel):
 class CreateOrderRequest(BaseModel):
     plan: str  # "basic" or "pro"
     billing_cycle: str = "monthly"  # "monthly" or "yearly"
-    coupon_code: Optional[str] = None  # Optional coupon code
+    coupon_code: str | None = None  # Optional coupon code
 
 class VerifyPaymentRequest(BaseModel):
     razorpay_order_id: str
@@ -127,7 +117,7 @@ class VerifyPaymentRequest(BaseModel):
     razorpay_signature: str
     plan: str
     billing_cycle: str = "monthly"
-    coupon_code: Optional[str] = None
+    coupon_code: str | None = None
 
 class ValidateCouponRequest(BaseModel):
     code: str
@@ -135,7 +125,7 @@ class ValidateCouponRequest(BaseModel):
     billing_cycle: str
 
 class CancelSubscriptionRequest(BaseModel):
-    reason: Optional[str] = None
+    reason: str | None = None
 
 # ── Plan Expiration Helper ─────────────────────────────────
 def check_and_expire_plan(user: User, db: Session) -> bool:
@@ -149,6 +139,7 @@ def check_and_expire_plan(user: User, db: Session) -> bool:
         user.billing_cycle = None
         user.plan_started_at = None
         user.plan_expires_at = None
+        user.plan_cycle_days = None
         db.commit()
         return True
     
@@ -169,16 +160,19 @@ def _issue_verification_challenge(user: User, db: Session) -> tuple[str, datetim
     user.email_verification_attempts = 0
     db.commit()
     
-    # Build magic link
-    magic_link = f"{FRONTEND_URL}/?email={user.email}&verify_token={magic_token}"
+    # Build magic link with URL-encoded query parameters
+    query_params = urllib.parse.urlencode({"email": user.email, "verify_token": magic_token})
+    magic_link = f"{FRONTEND_URL}/?{query_params}"
     
-    # Send email (provider errors are handled inside the email service)
+    # Send email (provider errors propagate for verification flows)
     send_verification_email(
         email=user.email,
         name=user.name,
         otp_code=otp_code,
         magic_link=magic_link,
-        expires_minutes=VERIFICATION_EXPIRY_MINUTES
+        expires_minutes=VERIFICATION_EXPIRY_MINUTES,
+        user_id=user.id,
+        db=db,
     )
     
     return user.email, expires_at
@@ -223,8 +217,22 @@ def register(request: Request, req: RegisterRequest, db: Session = Depends(get_d
 
     existing_user = db.query(User).filter(User.email == email).first()
     if existing_user:
+        if not existing_user.is_active:
+            raise HTTPException(status_code=403, detail="Account is disabled")
         # If user exists but not verified, allow re-registration (update password, resend verification)
         if not existing_user.email_verified:
+            sent_at = existing_user.email_verification_sent_at
+            if sent_at:
+                elapsed = (datetime.utcnow() - sent_at).total_seconds()
+                if elapsed < VERIFICATION_RESEND_COOLDOWN_SECONDS:
+                    retry_after = int(VERIFICATION_RESEND_COOLDOWN_SECONDS - elapsed)
+                    raise HTTPException(
+                        status_code=429,
+                        detail={
+                            "message": "Please wait before requesting another verification email.",
+                            "retry_after_seconds": retry_after,
+                        },
+                    )
             existing_user.hashed_password = hash_password(req.password)
             if req.name:
                 existing_user.name = req.name
@@ -262,6 +270,8 @@ def login(request: Request, req: LoginRequest, db: Session = Depends(get_db)):
     user = db.query(User).filter(User.email == email).first()
     if not user or not verify_password(req.password, user.hashed_password or ""):
         raise HTTPException(status_code=401, detail="Invalid email or password")
+    if not user.is_active:
+        raise HTTPException(status_code=403, detail="Account is disabled")
     if not user.email_verified:
         raise HTTPException(
             status_code=403,
@@ -277,7 +287,7 @@ def login(request: Request, req: LoginRequest, db: Session = Depends(get_db)):
     
     user.last_login = datetime.utcnow()
     db.commit()
-    token = create_token(user.id, user.email)
+    token = create_token(user.id, user.email, user.token_version or 0)
     return {"token": token, "user": {"email": user.email, "name": user.name, "picture": user.picture}}
 
 
@@ -291,6 +301,8 @@ def verify_email(request: Request, req: VerifyEmailRequest, db: Session = Depend
     user = db.query(User).filter(User.email == email).first()
     if not user:
         raise HTTPException(status_code=404, detail="Account not found")
+    if not user.is_active:
+        raise HTTPException(status_code=403, detail="Account is disabled")
     if user.email_verified:
         raise HTTPException(status_code=400, detail="Email is already verified")
 
@@ -303,11 +315,19 @@ def verify_email(request: Request, req: VerifyEmailRequest, db: Session = Depend
         raise HTTPException(status_code=429, detail="Too many failed attempts. Request a new verification email.")
 
     # Validate OTP or magic token
-    valid = False
+    otp_valid = False
+    token_valid = False
     if req.otp and user.email_verification_code_hash:
-        valid = hash_verification_value(req.otp.strip()) == user.email_verification_code_hash
+        otp_valid = hmac.compare_digest(
+            hash_verification_value(req.otp.strip()),
+            user.email_verification_code_hash,
+        )
     if req.token and user.email_verification_token_hash:
-        valid = hash_verification_value(req.token.strip()) == user.email_verification_token_hash
+        token_valid = hmac.compare_digest(
+            hash_verification_value(req.token.strip()),
+            user.email_verification_token_hash,
+        )
+    valid = otp_valid or token_valid
 
     if not valid:
         user.email_verification_attempts = (user.email_verification_attempts or 0) + 1
@@ -331,7 +351,7 @@ def verify_email(request: Request, req: VerifyEmailRequest, db: Session = Depend
         db=db,
     )
     
-    token = create_token(user.id, user.email)
+    token = create_token(user.id, user.email, user.token_version or 0)
     return {
         "token": token,
         "user": {"email": user.email, "name": user.name, "picture": user.picture}
@@ -345,6 +365,8 @@ def resend_verification(request: Request, req: ResendVerificationRequest, db: Se
     user = db.query(User).filter(User.email == email).first()
     if not user:
         raise HTTPException(status_code=404, detail="Account not found")
+    if not user.is_active:
+        raise HTTPException(status_code=403, detail="Account is disabled")
     if user.email_verified:
         raise HTTPException(status_code=400, detail="Email is already verified")
 
@@ -370,21 +392,33 @@ def resend_verification(request: Request, req: ResendVerificationRequest, db: Se
     return _verification_pending_payload(issued_email, expires_at)
 
 @app.post("/auth/google")
-def google_auth(req: GoogleAuthRequest, db: Session = Depends(get_db)):
-    google_info = verify_google_token(req.token)
-    google_email = normalize_email(google_info["email"])
-    existing_user = db.query(User).filter(User.email == google_email).first()
+@limiter.limit("10/minute")
+def google_auth(request: Request, req: GoogleAuthRequest, db: Session = Depends(get_db)):
+    if req.consent_token:
+        _require_legal_acceptance(req.accept_terms, req.accept_privacy)
+        google_info = decode_google_consent_token(req.consent_token)
+    elif req.token:
+        google_info = verify_google_token(req.token)
+        google_email = normalize_email(google_info["email"])
+        existing_user = db.query(User).filter(User.email == google_email).first()
 
-    if not existing_user:
-        if not (req.accept_terms and req.accept_privacy):
-            raise HTTPException(
-                status_code=404,
-                detail={
-                    "code": "ACCOUNT_NOT_FOUND",
-                    "message": "No account found for this Google email. Please create an account first.",
+        if existing_user and not existing_user.is_active:
+            raise HTTPException(status_code=403, detail="Account is disabled")
+
+        if not existing_user and not (req.accept_terms and req.accept_privacy):
+            return {
+                "needs_consent": True,
+                "status": "consent_required",
+                "message": "Please accept the Terms of Service, Privacy Policy, and AI Notice to finish creating your account.",
+                "consent_token": create_google_consent_token(google_info),
+                "user": {
                     "email": google_email,
+                    "name": google_info.get("name"),
+                    "picture": google_info.get("picture"),
                 },
-            )
+            }
+    else:
+        raise HTTPException(status_code=400, detail="Google token or consent token is required.")
 
     user, is_new_user = get_or_create_google_user(db, google_info)
 
@@ -402,7 +436,7 @@ def google_auth(req: GoogleAuthRequest, db: Session = Depends(get_db)):
             db=db,
         )
 
-    token = create_token(user.id, user.email)
+    token = create_token(user.id, user.email, user.token_version or 0)
     return {"token": token, "user": {"email": user.email, "name": user.name, "picture": user.picture}}
 
 @app.get("/me")
@@ -449,9 +483,27 @@ def get_usage(
     from plan_limits import get_usage_summary
     return get_usage_summary(db, current_user.id, current_user.plan)
 
+async def _read_upload_limited(file: UploadFile, max_bytes: int) -> tuple[bytes, bool]:
+    """Read an upload in 1MB chunks, stopping immediately if max_bytes is exceeded."""
+    chunks: list[bytes] = []
+    total = 0
+    chunk_size = 1024 * 1024
+    while True:
+        chunk = await file.read(chunk_size)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            return b"", True
+        chunks.append(chunk)
+    return b"".join(chunks), False
+
+
 # ── Profile Photo Endpoints ────────────────────────────────
 @app.post("/profile/photo")
+@limiter.limit("5/minute")
 async def upload_profile_photo(
+    request: Request,
     file: UploadFile = File(...),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
@@ -460,36 +512,48 @@ async def upload_profile_photo(
     # Check if Supabase is configured
     if not is_supabase_configured():
         raise HTTPException(500, "Image upload service not configured. Please contact support.")
-    
+
     # Validate file type
     allowed_types = ["image/jpeg", "image/png", "image/gif", "image/webp"]
     if file.content_type not in allowed_types:
         raise HTTPException(400, "Only JPEG, PNG, GIF, and WebP images are allowed.")
-    
-    # Read file content
-    contents = await file.read()
-    
-    # Validate file size (5MB max)
-    if len(contents) > 5 * 1024 * 1024:
+
+    # Stream file content with 5MB cap before full buffering
+    max_photo_bytes = 5 * 1024 * 1024
+    contents, exceeded = await _read_upload_limited(file, max_photo_bytes)
+    if exceeded:
         raise HTTPException(400, "Image too large. Maximum size is 5MB.")
-    
+    if not contents:
+        raise HTTPException(400, "Empty image file.")
+
+    # Verify real image format via Pillow magic/structure inspection
     try:
-        result = upload_profile_image(contents, current_user.id, file.filename)
-        
+        img = Image.open(io.BytesIO(contents))
+        img.verify()
+        if (img.format or "").upper() not in {"JPEG", "PNG", "GIF", "WEBP"}:
+            raise HTTPException(400, "Unsupported image format.")
+    except HTTPException:
+        raise
+    except (UnidentifiedImageError, Exception):
+        raise HTTPException(400, "Invalid or corrupted image file.")
+
+    try:
+        result = await run_in_threadpool(upload_profile_image, contents, current_user.id, file.filename)
+
         # Update user record
         current_user.picture = result["url"]
         current_user.profile_image_source = ProfileImageSource.UPLOAD.value
         db.commit()
-        
+
         return {
             "message": "Profile photo updated successfully",
             "picture": result["url"]
         }
-    except Exception as e:
-        raise HTTPException(500, f"Failed to upload image: {str(e)}")
+    except Exception:
+        raise HTTPException(500, "Failed to upload profile photo. Please try again.")
 
 @app.delete("/profile/photo")
-async def delete_profile_photo(
+def delete_profile_photo(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
@@ -512,7 +576,9 @@ async def delete_profile_photo(
 
 # ── Profile Details Endpoint ───────────────────────────────
 @app.put("/profile/details")
-async def update_profile_details(
+@limiter.limit("5/minute")
+def update_profile_details(
+    request: Request,
     req: ProfileUpdateRequest,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
@@ -535,6 +601,7 @@ async def update_profile_details(
         current_user.profession = req.profession
     
     # Handle password change
+    new_token = None
     if req.new_password:
         # For Google-only users who haven't set a password yet, allow setting without current_password
         if current_user.hashed_password:
@@ -545,20 +612,23 @@ async def update_profile_details(
                 raise HTTPException(401, "Current password is incorrect")
         
         # Validate new password strength
-        try:
-            validate_password_strength(req.new_password)
-        except HTTPException as e:
-            raise e
+        validate_password_strength(req.new_password)
         
         current_user.hashed_password = hash_password(req.new_password)
+        current_user.token_version = (current_user.token_version or 0) + 1
+        new_token = create_token(current_user.id, current_user.email, current_user.token_version)
     
     db.commit()
     
-    return {
+    response_payload = {
         "message": "Profile updated successfully",
         "name": current_user.name,
-        "profession": current_user.profession
+        "profession": current_user.profession,
+        "has_password": current_user.hashed_password is not None,
     }
+    if new_token:
+        response_payload["token"] = new_token
+    return response_payload
 
 # ── Admin Helper Functions ─────────────────────────────────
 ADMIN_SECRET = os.getenv("ADMIN_SECRET", "")
@@ -566,17 +636,26 @@ ADMIN_SECRET = os.getenv("ADMIN_SECRET", "")
 def _verify_admin_token(request: Request):
     """Verify admin authorization header"""
     auth_header = request.headers.get("Authorization", "")
-    if not ADMIN_SECRET or auth_header != f"Bearer {ADMIN_SECRET}":
+    expected = f"Bearer {ADMIN_SECRET}"
+    if not ADMIN_SECRET or not hmac.compare_digest(auth_header, expected):
         raise HTTPException(403, "Admin access denied")
 
-def _list_cleanup_targets(db: Session, mode: str, email_filter: Optional[str]):
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+def _list_cleanup_targets(db: Session, mode: str, email_filter: str | None):
     """List users, documents, and conversations matching cleanup criteria"""
+    if mode not in {"test", "filter", "all"}:
+        raise HTTPException(400, "Invalid cleanup mode. Use 'test', 'filter', or 'all'.")
     query = db.query(User)
     
     if mode == "test":
         query = query.filter(User.email.like("%test%"))
-    elif email_filter:
-        query = query.filter(User.email.like(f"%{email_filter}%"))
+    elif mode == "filter":
+        if not (email_filter and email_filter.strip()):
+            raise HTTPException(400, "email_filter is required when mode is 'filter'.")
+        escaped = _escape_like(email_filter.strip())
+        query = query.filter(User.email.like(f"%{escaped}%", escape="\\"))
     
     users = query.all()
     user_ids = [u.id for u in users]
@@ -587,29 +666,50 @@ def _list_cleanup_targets(db: Session, mode: str, email_filter: Optional[str]):
     return users, docs, convs
 
 def _execute_cleanup(db: Session, users: list, docs: list, convs: list, delete_files: bool, skip_pinecone: bool):
-    """Execute the actual cleanup"""
+    """Execute the actual cleanup across vector store, storage, and database"""
+    from ingest import delete_namespace
+
     result = {"users_deleted": 0, "documents_deleted": 0, "conversations_deleted": 0}
-    
-    # Delete conversations
-    for conv in convs:
-        db.delete(conv)
-        result["conversations_deleted"] += 1
-    
-    # Delete documents (and optionally their files)
+    user_ids = [u.id for u in users]
+    doc_ids = [d.id for d in docs]
+
+    if not skip_pinecone:
+        for doc in docs:
+            delete_namespace(doc.id)
+
     for doc in docs:
         if delete_files:
             try:
-                delete_document(doc.id, doc.user_id)
+                delete_stored_document(doc.user_id, doc.file_path)
             except Exception:
-                pass  # File may not exist
+                pass
         db.delete(doc)
         result["documents_deleted"] += 1
-    
-    # Delete users
+
+    for conv in convs:
+        db.delete(conv)
+        result["conversations_deleted"] += 1
+
+    if doc_ids:
+        db.query(DocumentChunk).filter(DocumentChunk.document_id.in_(doc_ids)).delete(synchronize_session=False)
+
+    if user_ids:
+        db.query(DocumentChunk).filter(DocumentChunk.user_id.in_(user_ids)).delete(synchronize_session=False)
+        db.query(UsageLog).filter(UsageLog.user_id.in_(user_ids)).delete(synchronize_session=False)
+        db.query(CouponUsage).filter(CouponUsage.user_id.in_(user_ids)).delete(synchronize_session=False)
+        db.query(Payment).filter(Payment.user_id.in_(user_ids)).delete(synchronize_session=False)
+        db.query(EmailLog).filter(EmailLog.user_id.in_(user_ids)).delete(synchronize_session=False)
+        for uid in user_ids:
+            if delete_files:
+                try:
+                    delete_profile_image(uid)
+                except Exception:
+                    pass
+
     for user in users:
         db.delete(user)
         result["users_deleted"] += 1
-    
+
     db.commit()
     return result
 
@@ -642,20 +742,75 @@ def admin_cleanup_data(request: Request, req: AdminCleanupRequest, db: Session =
 def _run_ingest(temp_file_path: str, document_id: str, user_id: str, filename: str) -> None:
     db = SessionLocal()
     try:
-        from ingest import ingest_pdf
-        ingest_pdf(temp_file_path, namespace=document_id, db=db, user_id=user_id, document_id=document_id)
+        from ingest import delete_namespace, ingest_pdf
+
+        ingest_pdf(
+            temp_file_path,
+            namespace=document_id,
+            db=db,
+            user_id=user_id,
+            document_id=document_id,
+            source_filename=filename,
+        )
         doc = db.query(Document).filter(Document.id == document_id).first()
-        if doc:
-            doc.status = "ready"
-        db.commit()
-    except Exception:
-        try:
-            doc = db.query(Document).filter(Document.id == document_id).first()
-            if doc:
-                doc.status = "failed"
+        if not doc:
+            # Document was deleted mid-ingestion; remove newly created vectors/chunks.
+            delete_namespace(document_id)
+            db.query(DocumentChunk).filter(DocumentChunk.document_id == document_id).delete(synchronize_session=False)
             db.commit()
-        except Exception:
-            pass
+            return
+
+        chunk_count = db.query(DocumentChunk).filter(DocumentChunk.document_id == document_id).count()
+        doc.chunk_count = chunk_count
+        doc.status = "ready"
+        db.commit()
+    except Exception as exc:
+        print(f"Background ingestion failed for {document_id}: {exc}", flush=True)
+        try:
+            db.rollback()
+            doc = db.query(Document).filter(Document.id == document_id).first()
+            stored_path = doc.file_path if doc else None
+            if doc:
+                was_active = doc.is_active
+                doc.status = "failed"
+                doc.is_active = False
+                if was_active:
+                    fallback_doc = (
+                        db.query(Document)
+                        .filter(
+                            Document.user_id == user_id,
+                            Document.id != document_id,
+                            Document.status == "ready",
+                        )
+                        .order_by(Document.uploaded_at.desc())
+                        .first()
+                    )
+                    if fallback_doc:
+                        fallback_doc.is_active = True
+
+            # Refund the upload credit when ingestion fails.
+            upload_logs = (
+                db.query(UsageLog)
+                .filter(UsageLog.user_id == user_id, UsageLog.action == "upload")
+                .order_by(UsageLog.created_at.desc())
+                .limit(20)
+                .all()
+            )
+            for log_row in upload_logs:
+                if log_row.extra_data and document_id in log_row.extra_data:
+                    db.delete(log_row)
+                    break
+
+            db.commit()
+
+            if stored_path:
+                try:
+                    delete_stored_document(user_id, stored_path)
+                except Exception:
+                    pass
+        except Exception as inner_exc:
+            print(f"Background ingestion failure cleanup error for {document_id}: {inner_exc}", flush=True)
+            db.rollback()
     finally:
         db.close()
         if os.path.exists(temp_file_path):
@@ -676,17 +831,19 @@ async def upload_pdf(
         raise HTTPException(500, "Storage service not configured. Please contact support.")
 
     # ═══ PLAN ENFORCEMENT ═══════════════════════════════════
-    from plan_limits import check_document_limit, check_file_size_limit, log_usage
+    from plan_limits import check_document_limit, get_plan_limits, log_usage
 
-    doc_limit = check_document_limit(db, current_user.id, current_user.plan)
+    locked_user = db.query(User).filter(User.id == current_user.id).with_for_update().first()
+    active_user = locked_user or current_user
+    doc_limit = check_document_limit(db, active_user.id, active_user.plan)
     if not doc_limit["can_upload"]:
         raise HTTPException(
             status_code=403,
             detail={
                 "error": "Document limit reached",
-                "message": f"Your {current_user.plan.title()} plan allows {doc_limit['max_allowed']} document uploads. You have used {doc_limit['current_count']} upload credits.",
+                "message": f"Your {active_user.plan.title()} plan allows {doc_limit['max_allowed']} document uploads. You have used {doc_limit['current_count']} upload credits.",
                 "upgrade_required": True,
-                "current_plan": current_user.plan
+                "current_plan": active_user.plan
             }
         )
 
@@ -694,68 +851,75 @@ async def upload_pdf(
     if file.content_type != "application/pdf":
         raise HTTPException(400, "Only PDF files are allowed. Please upload a .pdf file.")
 
-    # Validation 2 — file size (plan-based limit)
-    contents = await file.read()
-
-    size_limit = check_file_size_limit(current_user.plan, len(contents))
-    if not size_limit["allowed"]:
+    # Validation 2 — file size (stream-capped to prevent OOM DoS)
+    plan_limits = get_plan_limits(active_user.plan)
+    max_mb = plan_limits["max_file_size_mb"]
+    max_bytes = max_mb * 1024 * 1024
+    contents, exceeded = await _read_upload_limited(file, max_bytes)
+    if exceeded:
         raise HTTPException(
             status_code=403,
             detail={
                 "error": "File size limit exceeded",
-                "message": f"Your {current_user.plan.title()} plan allows files up to {size_limit['max_allowed_mb']}MB. This file is {size_limit['file_size_mb']}MB.",
+                "message": f"Your {active_user.plan.title()} plan allows files up to {max_mb}MB.",
                 "upgrade_required": True,
-                "current_plan": current_user.plan
+                "current_plan": active_user.plan
             }
         )
+    if not contents:
+        raise HTTPException(400, "Empty PDF file.")
 
     # Validation 3 — magic bytes (real PDF check)
     if not contents.startswith(b"%PDF"):
         raise HTTPException(400, "Invalid PDF file. File appears to be corrupted or not a real PDF.")
 
-    # Generate unique document ID — used as both DB primary key and Pinecone namespace
+    safe_filename = sanitize_filename(file.filename, fallback="document.pdf")
     doc_id = str(uuid.uuid4())
 
     # Upload to Supabase Storage
     try:
-        storage_result = upload_document(contents, current_user.id, doc_id, file.filename)
+        storage_result = await run_in_threadpool(upload_document, contents, active_user.id, doc_id, safe_filename)
         stored_filename = storage_result["stored_filename"]
-    except Exception as e:
-        raise HTTPException(500, f"Failed to upload document: {str(e)}")
+    except Exception:
+        raise HTTPException(500, "Failed to upload document. Please try again.")
 
     # Write to temp file — path is passed to the background task, which cleans it up
-    with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
-        tmp.write(contents)
-        temp_file_path = tmp.name
+    temp_file_path = None
+    try:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
+            tmp.write(contents)
+            temp_file_path = tmp.name
 
-    # Deactivate all previous documents for this user
-    db.query(Document).filter(Document.user_id == current_user.id).update({"is_active": False})
-    db.commit()
+        # Deactivate all previous documents for this user
+        db.query(Document).filter(Document.user_id == active_user.id).update({"is_active": False})
 
-    # Create document record with status=pending — background task will flip it to ready/failed
-    doc = Document(
-        id          = doc_id,
-        user_id     = current_user.id,
-        filename    = file.filename,
-        file_path   = stored_filename,
-        file_size   = str(len(contents)),
-        chunk_count = 0,
-        is_active   = True,
-        status      = "pending"
-    )
-    db.add(doc)
-    db.commit()
+        # Create document record with status=pending — background task will flip it to ready/failed
+        doc = Document(
+            id          = doc_id,
+            user_id     = active_user.id,
+            filename    = safe_filename,
+            file_path   = stored_filename,
+            file_size   = str(len(contents)),
+            chunk_count = 0,
+            is_active   = True,
+            status      = "pending"
+        )
+        db.add(doc)
+        db.commit()
 
-    # Consume one document credit as soon as upload is accepted.
-    # Deleting a document does not refund this credit.
-    log_usage(db, current_user.id, "upload", {"document_id": doc_id, "filename": file.filename})
+        # Consume one document credit; refunded if background ingestion fails.
+        log_usage(db, active_user.id, "upload", {"document_id": doc_id, "filename": safe_filename})
 
-    # Kick off ingestion — runs after this response is sent
-    background_tasks.add_task(_run_ingest, temp_file_path, doc_id, current_user.id, file.filename)
+        # Kick off ingestion — runs after this response is sent
+        background_tasks.add_task(_run_ingest, temp_file_path, doc_id, active_user.id, safe_filename)
+    except Exception:
+        if temp_file_path and os.path.exists(temp_file_path):
+            os.remove(temp_file_path)
+        raise
 
     return {
         "message":     "Upload received, indexing in background",
-        "filename":    file.filename,
+        "filename":    safe_filename,
         "document_id": doc_id,
         "file_path":   stored_filename,
         "status":      "pending"
@@ -763,63 +927,64 @@ async def upload_pdf(
 
 # ── Serve Document Files ───────────────────────────────────
 @app.get("/files/{document_id}")
-async def get_document_file(
+def get_document_file(
     document_id: str,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
     """Get a signed URL for a document or redirect to it"""
-    # Find the document
     doc = db.query(Document).filter(Document.id == document_id).first()
-    
+
     if not doc:
         raise HTTPException(404, "Document not found")
-    
-    # Ensure user owns this document
+
     if doc.user_id != current_user.id:
         raise HTTPException(403, "Access denied")
-    
-    # Get signed URL from Supabase (valid for 1 hour)
+
     url = get_document_url(current_user.id, doc.file_path, expires_in=3600)
-    
+
     if not url:
         raise HTTPException(500, "Could not generate document URL")
-    
+
     return {"url": url, "filename": doc.filename}
 
 @app.get("/files/{document_id}/download")
-async def download_document_file(
+@limiter.limit("30/minute")
+def download_document_file(
+    request: Request,
     document_id: str,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
     """Download a document file directly"""
-    # Find the document
     doc = db.query(Document).filter(Document.id == document_id).first()
-    
+
     if not doc:
         raise HTTPException(404, "Document not found")
-    
-    # Ensure user owns this document
+
     if doc.user_id != current_user.id:
         raise HTTPException(403, "Access denied")
-    
-    # Download from Supabase
+
     contents = download_document(current_user.id, doc.file_path)
-    
+
     if not contents:
         raise HTTPException(500, "Could not download document")
-    
+
+    safe_name = sanitize_filename(doc.filename, fallback="document.pdf")
+    encoded_name = urllib.parse.quote(safe_name)
     return Response(
         content=contents,
         media_type="application/pdf",
-        headers={"Content-Disposition": f'attachment; filename="{doc.filename}"'}
+        headers={
+            "Content-Disposition": f"attachment; filename=\"{safe_name}\"; filename*=UTF-8''{encoded_name}",
+            "X-Content-Type-Options": "nosniff",
+        },
     )
 
 # ── Query ──────────────────────────────────────────────────
 @app.post("/query")
 @limiter.limit("20/day")
-async def query(
+def query(
     request: Request,
     req: QueryRequest,
     current_user: User = Depends(get_current_user),
@@ -827,51 +992,56 @@ async def query(
 ):
     # ═══ PLAN ENFORCEMENT ═══════════════════════════════════
     from plan_limits import check_question_limit, log_usage
-    
-    question_limit = check_question_limit(db, current_user.id, current_user.plan)
+
+    locked_user = db.query(User).filter(User.id == current_user.id).with_for_update().first()
+    active_user = locked_user or current_user
+    question_limit = check_question_limit(db, active_user.id, active_user.plan)
     if not question_limit["can_ask"]:
         raise HTTPException(
             status_code=403,
             detail={
                 "error": "Question limit reached",
-                "message": f"Your {current_user.plan.title()} plan allows {question_limit['max_allowed']} questions per month. You've used {question_limit['current_count']}.",
+                "message": f"Your {active_user.plan.title()} plan allows {question_limit['max_allowed']} questions per month. You've used {question_limit['current_count']}.",
                 "upgrade_required": True,
-                "current_plan": current_user.plan,
+                "current_plan": active_user.plan,
                 "questions_used": question_limit["current_count"],
                 "questions_limit": question_limit["max_allowed"]
             }
         )
-    
+
     active_doc = db.query(Document).filter(
-        Document.user_id   == current_user.id,
+        Document.user_id   == active_user.id,
         Document.is_active == True
     ).first()
 
     if not active_doc:
         raise HTTPException(400, "No document uploaded. Please upload a PDF first.")
+    if active_doc.status == "pending":
+        raise HTTPException(409, "Document is still indexing. Please wait a moment and try again.")
+    if active_doc.status == "failed":
+        raise HTTPException(400, "Document indexing failed. Please delete and re-upload this document.")
 
-    # Import the new function — not get_rag_chain anymore
     from rag import query_with_sources
 
     result = query_with_sources(
         question    = req.question,
         namespace   = active_doc.id,
         db          = db,
-        user_id     = current_user.id,
+        user_id     = active_user.id,
         document_id = active_doc.id
     )
-    
+
     # Log usage for plan tracking
-    log_usage(db, current_user.id, "question", {"document_id": active_doc.id, "question": req.question[:100]})
+    log_usage(db, active_user.id, "question", {"document_id": active_doc.id, "question": req.question[:100]})
 
     return {
         "answer":  result["answer"],
-        "sources": result["sources"]   # ← new field
+        "sources": result["sources"]
     }
 
 # ── History ────────────────────────────────────────────────
 @app.get("/history")
-async def get_history(
+def get_history(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
@@ -899,13 +1069,14 @@ async def get_history(
             "filename":    active_doc.filename,
             "file_path":   active_doc.file_path,
             "uploaded_at": active_doc.uploaded_at.isoformat(),
-            "file_size":   active_doc.file_size
+            "file_size":   active_doc.file_size,
+            "status":      active_doc.status or "ready",
         }
     }
 
 # ── Documents list ─────────────────────────────────────────
 @app.get("/documents")
-async def get_documents(
+def get_documents(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
@@ -930,7 +1101,7 @@ async def get_documents(
 
 # ── Document status (for background indexing polling) ──────
 @app.get("/documents/{document_id}/status")
-async def get_document_status(
+def get_document_status(
     document_id: str,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
@@ -945,7 +1116,7 @@ async def get_document_status(
 
 # ── Switch active document ─────────────────────────────────
 @app.post("/documents/{document_id}/activate")
-async def activate_document(
+def activate_document(
     document_id: str,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
@@ -981,13 +1152,14 @@ async def activate_document(
             "filename":    doc.filename,
             "file_path":   doc.file_path,
             "uploaded_at": doc.uploaded_at.isoformat(),
-            "file_size":   doc.file_size
+            "file_size":   doc.file_size,
+            "status":      doc.status or "ready",
         }
     }
 
 # ── Delete document ────────────────────────────────────────
 @app.delete("/documents/{document_id}")
-async def delete_document(
+def delete_document(
     document_id: str,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
@@ -1016,8 +1188,9 @@ async def delete_document(
 
     # Legacy local-disk cleanup (for any old pre-Supabase files).
     try:
-        disk_path = f"uploads/{stored_name}"
-        if os.path.exists(disk_path):
+        safe_leaf = os.path.basename(stored_name or "")
+        disk_path = os.path.join("uploads", safe_leaf) if safe_leaf else ""
+        if disk_path and os.path.exists(disk_path):
             os.remove(disk_path)
     except Exception:
         pass
@@ -1028,10 +1201,11 @@ async def delete_document(
         DocumentChunk.user_id == current_user.id,
     ).delete(synchronize_session=False)
 
-    # Delete conversation
+    # Delete conversation scoped to tenant
     db.query(Conversation).filter(
-        Conversation.document_id == document_id
-    ).delete()
+        Conversation.document_id == document_id,
+        Conversation.user_id == current_user.id,
+    ).delete(synchronize_session=False)
 
     # Delete document record
     db.delete(doc)
@@ -1059,7 +1233,8 @@ async def delete_document(
                     "filename":    latest.filename,
                     "file_path":   latest.file_path,
                     "uploaded_at": latest.uploaded_at.isoformat(),
-                    "file_size":   latest.file_size
+                    "file_size":   latest.file_size,
+                    "status":      latest.status or "ready",
                 },
                 "messages": messages
             }
@@ -1068,7 +1243,8 @@ async def delete_document(
 
 # ── Payment Endpoints ──────────────────────────────────────
 from payment import (
-    create_order, verify_payment_signature, is_razorpay_configured, 
+    create_order, verify_payment_signature, verify_webhook_signature,
+    fetch_razorpay_payment, is_razorpay_configured,
     get_plan_level, PLAN_PRICES, calculate_proration
 )
 
@@ -1115,7 +1291,9 @@ def _get_actual_amount_paid(db: Session, current_user: User) -> float | None:
     ).order_by(Payment.completed_at.desc()).first()
 
     if latest_payment:
-        return latest_payment.amount
+        if latest_payment.net_paid_ex_gst is not None:
+            return latest_payment.net_paid_ex_gst
+        return max(0.0, round(latest_payment.amount - (latest_payment.gst_amount or 0.0), 2))
 
     return None
 
@@ -1129,7 +1307,8 @@ def _calculate_upgrade_breakdown(db: Session, current_user: User, plan: str, bil
         plan_expires_at=current_user.plan_expires_at,
         new_plan=plan,
         new_billing_cycle=billing_cycle,
-        actual_amount_paid=actual_amount_paid
+        actual_amount_paid=actual_amount_paid,
+        current_cycle_days=current_user.plan_cycle_days,
     )
 
 
@@ -1138,9 +1317,10 @@ def _calculate_coupon_discount(coupon: Coupon, subtotal: float) -> float:
         return 0.0
 
     if coupon.discount_type == "percentage":
-        return round(subtotal * (coupon.discount_value / 100), 2)
+        pct = min(max(float(coupon.discount_value or 0), 0.0), 100.0)
+        return round(subtotal * (pct / 100), 2)
 
-    return round(min(coupon.discount_value, subtotal), 2)
+    return round(min(max(float(coupon.discount_value or 0), 0.0), subtotal), 2)
 
 
 def _validate_coupon_for_subtotal(
@@ -1173,10 +1353,10 @@ def _validate_coupon_for_subtotal(
     if coupon.valid_until and coupon.valid_until < now:
         raise HTTPException(400, "Uh oh... seems like this coupon has expired. Try another one!")
 
-    if coupon.max_uses and coupon.used_count >= coupon.max_uses:
+    if coupon.max_uses is not None and (coupon.used_count or 0) >= coupon.max_uses:
         raise HTTPException(400, "Oh no! This coupon has been fully redeemed. Try another one!")
 
-    if coupon.per_user_limit and coupon.per_user_limit > 0:
+    if coupon.per_user_limit is not None and coupon.per_user_limit > 0:
         user_usage_count = db.query(CouponUsage).filter(
             CouponUsage.coupon_id == normalized_code,
             CouponUsage.user_id == current_user.id
@@ -1191,8 +1371,8 @@ def _validate_coupon_for_subtotal(
             if isinstance(applicable, list) and plan not in applicable:
                 plan_name = plan.capitalize()
                 raise HTTPException(400, f"Oops! This coupon doesn't work for the {plan_name} plan. Try it with another plan!")
-        except json.JSONDecodeError:
-            pass
+        except json.JSONDecodeError as exc:
+            raise HTTPException(500, "Coupon configuration error. Please contact support.") from exc
 
     if coupon.min_amount and subtotal < coupon.min_amount:
         raise HTTPException(400, f"This coupon requires a minimum order of ₹{int(coupon.min_amount)}. Try a yearly plan!")
@@ -1201,7 +1381,7 @@ def _validate_coupon_for_subtotal(
     return coupon, normalized_code, discount
 
 @app.get("/payment/calculate-upgrade")
-async def calculate_upgrade_price(
+def calculate_upgrade_price(
     plan: str,
     billing_cycle: str,
     current_user: User = Depends(get_current_user),
@@ -1212,18 +1392,6 @@ async def calculate_upgrade_price(
     
     IMPORTANT: Credit is calculated based on what user ACTUALLY PAID, not base plan price.
     This prevents exploit where users use coupons and get credit for full price.
-    
-    Allowed transitions:
-    - Free → Any paid plan (monthly or yearly)
-    - Any paid plan → Higher tier (monthly or yearly)
-    - Any paid monthly → Same plan yearly (billing cycle upgrade)
-    - Any paid plan → Lower tier yearly (switching to yearly of lower tier)
-    
-    NOT allowed:
-    - Same plan + same cycle (no change)
-    - Lower tier monthly (downgrade)
-    
-    Returns full price breakdown including GST.
     """
     _validate_paid_plan_and_cycle(plan, billing_cycle)
     _validate_plan_transition(current_user, plan, billing_cycle)
@@ -1245,7 +1413,7 @@ async def calculate_upgrade_price(
 
 @app.post("/payment/create-order")
 @limiter.limit("5/minute")
-async def create_payment_order(
+def create_payment_order(
     request: Request,
     req: CreateOrderRequest,
     current_user: User = Depends(get_current_user),
@@ -1274,13 +1442,50 @@ async def create_payment_order(
         adjusted_total = round(adjusted_subtotal + adjusted_gst, 2)
 
         amount_paise = int(round(adjusted_total * 100))
-        
+
         # Minimum amount check (Razorpay minimum is ₹1)
         if amount_paise < 100:
-            amount_paise = 100  # Minimum ₹1
-        
+            amount_paise = 100
+        charged_total = round(amount_paise / 100, 2)
+
         order_data = create_order(req.plan, req.billing_cycle, current_user.email, amount_paise)
-        
+
+        # Persist server-side order intent so /payment/verify cannot be tampered with
+        pending_payment = db.query(Payment).filter(
+            Payment.razorpay_order_id == order_data["order_id"]
+        ).first()
+        if pending_payment and pending_payment.user_id != current_user.id:
+            raise HTTPException(409, "Order conflict. Please retry checkout.")
+        if not pending_payment:
+            pending_payment = Payment(
+                id=str(uuid.uuid4()),
+                user_id=current_user.id,
+                razorpay_order_id=order_data["order_id"],
+                plan=req.plan,
+                billing_cycle=req.billing_cycle,
+                amount=charged_total,
+                base_amount=breakdown["base_price"],
+                discount_amount=round(breakdown["credit"] + coupon_discount, 2),
+                gst_amount=adjusted_gst,
+                net_paid_ex_gst=adjusted_subtotal,
+                expected_amount_paise=amount_paise,
+                coupon_code=normalized_coupon_code,
+                status="pending",
+            )
+            db.add(pending_payment)
+        else:
+            pending_payment.plan = req.plan
+            pending_payment.billing_cycle = req.billing_cycle
+            pending_payment.amount = charged_total
+            pending_payment.base_amount = breakdown["base_price"]
+            pending_payment.discount_amount = round(breakdown["credit"] + coupon_discount, 2)
+            pending_payment.gst_amount = adjusted_gst
+            pending_payment.net_paid_ex_gst = adjusted_subtotal
+            pending_payment.expected_amount_paise = amount_paise
+            pending_payment.coupon_code = normalized_coupon_code
+            pending_payment.status = "pending"
+        db.commit()
+
         # Include breakdown in response with coupon info
         order_data["breakdown"] = {
             **breakdown,
@@ -1288,34 +1493,111 @@ async def create_payment_order(
             "coupon_discount": coupon_discount,
             "adjusted_subtotal": adjusted_subtotal,
             "adjusted_gst": adjusted_gst,
-            "adjusted_total": adjusted_total
+            "adjusted_total": charged_total,
         }
-        
+
         return order_data
     except HTTPException:
         raise
-    except Exception as e:
-        raise HTTPException(500, f"Failed to create order: {str(e)}")
+    except Exception:
+        raise HTTPException(500, "Failed to create payment order. Please try again.")
+
+
+def _finalize_successful_payment(
+    *,
+    db: Session,
+    user: User,
+    payment: Payment,
+    razorpay_payment_id: str,
+    payment_method: str | None = None,
+) -> dict:
+    """Apply plan upgrade and atomic coupon consumption for a verified Payment row."""
+    now = datetime.utcnow()
+    plan = payment.plan
+    billing_cycle = payment.billing_cycle
+
+    breakdown = _calculate_upgrade_breakdown(db, user, plan, billing_cycle)
+    if payment.coupon_code:
+        coupon = db.query(Coupon).filter(Coupon.id == payment.coupon_code).with_for_update().first()
+        if not coupon or not coupon.is_active:
+            raise HTTPException(400, "Coupon is no longer valid.")
+        if coupon.per_user_limit is not None and coupon.per_user_limit > 0:
+            used_by_user = db.query(CouponUsage).filter(
+                CouponUsage.coupon_id == coupon.id,
+                CouponUsage.user_id == user.id,
+            ).count()
+            if used_by_user >= coupon.per_user_limit:
+                raise HTTPException(400, "You've already used this coupon! Each coupon can only be used once.")
+        updated = db.execute(
+            text(
+                "UPDATE coupons SET used_count = COALESCE(used_count, 0) + 1 "
+                "WHERE id = :cid AND (max_uses IS NULL OR COALESCE(used_count, 0) < max_uses)"
+            ),
+            {"cid": coupon.id},
+        )
+        if updated.rowcount == 0:
+            raise HTTPException(400, "Oh no! This coupon has been fully redeemed. Try another one!")
+        db.add(CouponUsage(coupon_id=coupon.id, user_id=user.id))
+
+    payment.razorpay_payment_id = razorpay_payment_id
+    payment.status = "success"
+    payment.completed_at = now
+    if payment_method:
+        payment.payment_method = payment_method
+
+    user.plan = plan
+    user.billing_cycle = billing_cycle
+    user.plan_started_at = now
+    expires_raw = breakdown["new_plan_expires_at"].replace("Z", "+00:00")
+    user.plan_expires_at = datetime.fromisoformat(expires_raw)
+    user.plan_cycle_days = breakdown["new_plan_days"]
+    user.cancelled_at = None
+    db.commit()
+
+    send_payment_receipt_email(
+        email=user.email,
+        name=user.name,
+        plan=payment.plan,
+        billing_cycle=payment.billing_cycle,
+        amount=payment.amount,
+        base_amount=payment.base_amount,
+        discount_amount=payment.discount_amount,
+        gst_amount=payment.gst_amount,
+        payment_id=payment.id,
+        razorpay_payment_id=payment.razorpay_payment_id,
+        invoice_date=payment.completed_at.isoformat() if payment.completed_at else now.isoformat(),
+        user_id=user.id,
+        db=db,
+    )
+
+    return {
+        "success": True,
+        "message": f"Successfully upgraded to {plan.capitalize()} plan ({billing_cycle})",
+        "plan": plan,
+        "billing_cycle": billing_cycle,
+        "expires_at": user.plan_expires_at.isoformat(),
+        "payment_id": payment.id,
+    }
+
 
 @app.post("/payment/verify")
 @limiter.limit("10/minute")
-async def verify_payment(
+def verify_payment(
     request: Request,
     req: VerifyPaymentRequest,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    """Verify Razorpay payment and upgrade user plan"""
+    """Verify Razorpay payment against persisted server-side order and upgrade user plan"""
     if not is_razorpay_configured():
         raise HTTPException(500, "Payment service not configured.")
-    
-    # Verify signature
+
+    # Verify HMAC signature first
     is_valid = verify_payment_signature(
         req.razorpay_order_id,
         req.razorpay_payment_id,
         req.razorpay_signature
     )
-    
     if not is_valid:
         raise HTTPException(400, "Payment verification failed. Invalid signature.")
 
@@ -1327,7 +1609,8 @@ async def verify_payment(
     if existing_payment:
         if existing_payment.user_id != current_user.id:
             raise HTTPException(400, "Payment verification failed. Payment belongs to a different account.")
-
+        if existing_payment.razorpay_order_id != req.razorpay_order_id:
+            raise HTTPException(400, "Payment verification failed. Order mismatch.")
         return {
             "success": True,
             "message": "Payment already verified for this transaction.",
@@ -1338,84 +1621,118 @@ async def verify_payment(
             "idempotent": True
         }
 
-    _validate_paid_plan_and_cycle(req.plan, req.billing_cycle)
-    _validate_plan_transition(current_user, req.plan, req.billing_cycle)
-    
-    now = datetime.utcnow()
+    pending_payment = db.query(Payment).filter(
+        Payment.razorpay_order_id == req.razorpay_order_id
+    ).with_for_update().first()
 
-    breakdown = _calculate_upgrade_breakdown(db, current_user, req.plan, req.billing_cycle)
-    coupon, normalized_coupon_code, coupon_discount = _validate_coupon_for_subtotal(
+    if not pending_payment:
+        raise HTTPException(404, "Payment order not found. Please initiate checkout again.")
+    if pending_payment.user_id != current_user.id:
+        raise HTTPException(403, "Payment verification failed. Order belongs to a different account.")
+    if pending_payment.status == "success":
+        return {
+            "success": True,
+            "message": "Payment already verified for this transaction.",
+            "plan": pending_payment.plan,
+            "billing_cycle": pending_payment.billing_cycle,
+            "expires_at": current_user.plan_expires_at.isoformat() if current_user.plan_expires_at else None,
+            "payment_id": pending_payment.id,
+            "idempotent": True,
+        }
+
+    if req.plan != pending_payment.plan or req.billing_cycle != pending_payment.billing_cycle:
+        raise HTTPException(400, "Payment verification failed. Order plan mismatch.")
+
+    # When live Razorpay credentials are active, verify captured status & exact amount via API.
+    rp_payment = fetch_razorpay_payment(req.razorpay_payment_id)
+    payment_method = None
+    if rp_payment is not None:
+        if rp_payment.get("order_id") != req.razorpay_order_id:
+            raise HTTPException(400, "Payment verification failed. Razorpay order mismatch.")
+        if rp_payment.get("currency") != "INR":
+            raise HTTPException(400, "Payment verification failed. Invalid currency.")
+        if rp_payment.get("status") not in {"captured", "authorized"}:
+            raise HTTPException(400, "Payment has not been completed.")
+        if pending_payment.expected_amount_paise is not None and int(rp_payment.get("amount", 0)) != pending_payment.expected_amount_paise:
+            raise HTTPException(400, "Payment verification failed. Paid amount mismatch.")
+        payment_method = rp_payment.get("method")
+
+    _validate_paid_plan_and_cycle(pending_payment.plan, pending_payment.billing_cycle)
+    _validate_plan_transition(current_user, pending_payment.plan, pending_payment.billing_cycle)
+
+    return _finalize_successful_payment(
         db=db,
-        current_user=current_user,
-        code=req.coupon_code,
-        plan=req.plan,
-        subtotal=breakdown["subtotal"]
-    )
-
-    if coupon:
-        coupon_usage = CouponUsage(
-            coupon_id=coupon.id,
-            user_id=current_user.id
-        )
-        db.add(coupon_usage)
-        coupon.used_count += 1
-
-    adjusted_subtotal = round(max(0, breakdown["subtotal"] - coupon_discount), 2)
-    adjusted_gst = round(adjusted_subtotal * (breakdown["gst_rate"] / 100), 2)
-    adjusted_total = round(adjusted_subtotal + adjusted_gst, 2)
-    
-    # Create payment record
-    payment = Payment(
-        id=str(uuid.uuid4()),
-        user_id=current_user.id,
-        razorpay_order_id=req.razorpay_order_id,
+        user=current_user,
+        payment=pending_payment,
         razorpay_payment_id=req.razorpay_payment_id,
-        plan=req.plan,
-        billing_cycle=req.billing_cycle,
-        amount=adjusted_total,
-        base_amount=breakdown["base_price"],
-        discount_amount=round(breakdown["credit"] + coupon_discount, 2),
-        gst_amount=adjusted_gst,
-        coupon_code=normalized_coupon_code,
-        status="success",
-        completed_at=now
+        payment_method=payment_method,
     )
-    db.add(payment)
-    
-    # Update user plan
-    current_user.plan = req.plan
-    current_user.billing_cycle = req.billing_cycle
-    current_user.plan_started_at = now
-    # Use the calculated expiry date from breakdown (accounts for extended time from credit)
-    expires_raw = breakdown["new_plan_expires_at"].replace("Z", "+00:00")
-    current_user.plan_expires_at = datetime.fromisoformat(expires_raw)
-    current_user.cancelled_at = None  # Clear any previous cancellation
-    db.commit()
 
-    send_payment_receipt_email(
-        email=current_user.email,
-        name=current_user.name,
-        plan=payment.plan,
-        billing_cycle=payment.billing_cycle,
-        amount=payment.amount,
-        base_amount=payment.base_amount,
-        discount_amount=payment.discount_amount,
-        gst_amount=payment.gst_amount,
-        payment_id=payment.id,
-        razorpay_payment_id=payment.razorpay_payment_id,
-        invoice_date=payment.completed_at.isoformat() if payment.completed_at else now.isoformat(),
-        user_id=current_user.id,
-        db=db,
-    )
-    
-    return {
-        "success": True,
-        "message": f"Successfully upgraded to {req.plan.capitalize()} plan ({req.billing_cycle})",
-        "plan": req.plan,
-        "billing_cycle": req.billing_cycle,
-        "expires_at": current_user.plan_expires_at.isoformat(),
-        "payment_id": payment.id
-    }
+
+@app.post("/payment/webhook")
+async def razorpay_webhook(request: Request, db: Session = Depends(get_db)):
+    """Handle asynchronous Razorpay webhooks (capture, failure, refund)."""
+    raw_body = await request.body()
+    signature = request.headers.get("X-Razorpay-Signature", "")
+    if not verify_webhook_signature(raw_body, signature):
+        raise HTTPException(400, "Invalid webhook signature.")
+
+    try:
+        event = json.loads(raw_body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HTTPException(400, "Invalid webhook payload.") from exc
+
+    event_name = event.get("event")
+    payment_entity = (event.get("payload") or {}).get("payment", {}).get("entity") or {}
+    order_id = payment_entity.get("order_id")
+    payment_id = payment_entity.get("id")
+
+    if event_name == "payment.captured" and order_id and payment_id:
+        pending_payment = db.query(Payment).filter(
+            Payment.razorpay_order_id == order_id
+        ).with_for_update().first()
+        if pending_payment and pending_payment.status != "success":
+            if pending_payment.expected_amount_paise is not None and int(payment_entity.get("amount", 0)) != pending_payment.expected_amount_paise:
+                return {"received": True, "ignored": "amount_mismatch"}
+            user = db.query(User).filter(User.id == pending_payment.user_id).with_for_update().first()
+            if user:
+                _finalize_successful_payment(
+                    db=db,
+                    user=user,
+                    payment=pending_payment,
+                    razorpay_payment_id=payment_id,
+                    payment_method=payment_entity.get("method"),
+                )
+    elif event_name == "payment.failed" and order_id:
+        pending_payment = db.query(Payment).filter(
+            Payment.razorpay_order_id == order_id,
+            Payment.status == "pending",
+        ).with_for_update().first()
+        if pending_payment:
+            pending_payment.status = "failed"
+            if payment_id:
+                pending_payment.razorpay_payment_id = payment_id
+            db.commit()
+    elif event_name in {"refund.created", "payment.refunded"}:
+        refund_entity = (event.get("payload") or {}).get("refund", {}).get("entity") or {}
+        target_payment_id = refund_entity.get("payment_id") or payment_id
+        if target_payment_id:
+            paid_row = db.query(Payment).filter(
+                Payment.razorpay_payment_id == target_payment_id,
+                Payment.status == "success",
+            ).with_for_update().first()
+            if paid_row:
+                paid_row.status = "refunded"
+                user = db.query(User).filter(User.id == paid_row.user_id).with_for_update().first()
+                if user and user.plan == paid_row.plan:
+                    user.plan = "free"
+                    user.billing_cycle = None
+                    user.plan_started_at = None
+                    user.plan_expires_at = None
+                    user.plan_cycle_days = None
+                db.commit()
+
+    return {"received": True}
 
 @app.get("/payment/prices")
 def get_prices():
@@ -1433,7 +1750,9 @@ def get_prices():
 
 # ── Coupon Endpoints ──────────────────────────────────────
 @app.post("/coupon/validate")
-async def validate_coupon(
+@limiter.limit("20/minute")
+def validate_coupon(
+    request: Request,
     req: ValidateCouponRequest,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
@@ -1462,7 +1781,7 @@ async def validate_coupon(
     }
 
 @app.post("/subscription/cancel")
-async def cancel_subscription(
+def cancel_subscription(
     req: CancelSubscriptionRequest,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
@@ -1485,7 +1804,7 @@ async def cancel_subscription(
     }
 
 @app.get("/billing/history")
-async def get_billing_history(
+def get_billing_history(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
@@ -1507,6 +1826,7 @@ async def get_billing_history(
                 "discount": p.discount_amount,
                 "gst": p.gst_amount,
                 "coupon": p.coupon_code,
+                "status": p.status,
                 "payment_method": p.payment_method,
                 "razorpay_payment_id": p.razorpay_payment_id
             }
@@ -1523,21 +1843,14 @@ async def get_billing_history(
 
 # ── Analytics ─────────────────────────────────────────────
 @app.get("/analytics")
-async def get_analytics(
+def get_analytics(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
     """
     Usage analytics for the current user.
-
-    Returns:
-    - Total queries and uploads this month
-    - Daily query counts for the last 30 days (for trend chart)
-    - Total document and conversation counts
-    - Top documents by query volume
     """
     from sqlalchemy import func
-    from database import UsageLog, Document, Conversation
 
     now = datetime.utcnow()
     month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
@@ -1567,7 +1880,6 @@ async def get_analytics(
     ).count()
 
     # ── Daily query trend (last 30 days) ─────────────────────
-    # Produces a list of {date, count} objects for charting
     daily_rows = (
         db.query(
             func.date(UsageLog.created_at).label("day"),
@@ -1585,39 +1897,45 @@ async def get_analytics(
     daily_trend = [{"date": str(row.day), "queries": row.count} for row in daily_rows]
 
     # ── Top documents by query count ─────────────────────────
-    # Joins UsageLog with Document to surface most-queried files
-    doc_rows = (
-        db.query(
-            UsageLog.extra_data,
-            func.count(UsageLog.id).label("count"),
-        )
+    question_logs = (
+        db.query(UsageLog.extra_data)
         .filter(
             UsageLog.user_id == current_user.id,
             UsageLog.action == "question",
         )
-        .group_by(UsageLog.extra_data)
-        .order_by(func.count(UsageLog.id).desc())
-        .limit(5)
         .all()
     )
 
-    top_documents = []
-    seen_doc_ids = set()
-    for row in doc_rows:
-        try:
-            data = json.loads(row.extra_data or "{}")
-            doc_id = data.get("document_id")
-            if not doc_id or doc_id in seen_doc_ids:
-                continue
-            seen_doc_ids.add(doc_id)
-            doc = db.query(Document).filter(Document.id == doc_id).first()
-            top_documents.append({
-                "document_id": doc_id,
-                "filename": doc.filename if doc else "Unknown",
-                "query_count": row.count,
-            })
-        except (json.JSONDecodeError, AttributeError):
+    doc_counts: dict[str, int] = {}
+    for (extra_raw,) in question_logs:
+        if not extra_raw:
             continue
+        try:
+            data = json.loads(extra_raw)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        doc_id = data.get("document_id")
+        if doc_id:
+            doc_counts[doc_id] = doc_counts.get(doc_id, 0) + 1
+
+    sorted_doc_ids = sorted(doc_counts, key=doc_counts.get, reverse=True)[:5]
+    docs_by_id = {}
+    if sorted_doc_ids:
+        docs = (
+            db.query(Document)
+            .filter(Document.user_id == current_user.id, Document.id.in_(sorted_doc_ids))
+            .all()
+        )
+        docs_by_id = {d.id: d.filename for d in docs}
+
+    top_documents = [
+        {
+            "document_id": doc_id,
+            "filename": docs_by_id.get(doc_id, "Unknown"),
+            "query_count": doc_counts[doc_id],
+        }
+        for doc_id in sorted_doc_ids
+    ]
 
     return {
         "monthly": {
@@ -1637,13 +1955,4 @@ async def get_analytics(
 # ── Health ─────────────────────────────────────────────────
 @app.get("/health")
 def health():
-    from payment import RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET, RAZORPAY_AVAILABLE
-    return {
-        "status": "ok",
-        "razorpay": {
-            "sdk_installed": RAZORPAY_AVAILABLE,
-            "key_id_set": bool(RAZORPAY_KEY_ID),
-            "key_id_prefix": RAZORPAY_KEY_ID[:10] if RAZORPAY_KEY_ID else None,
-            "key_secret_set": bool(RAZORPAY_KEY_SECRET),
-        }
-    }
+    return {"status": "ok"}
